@@ -25,6 +25,17 @@
 	border-color: #f59e0b;
 	color: #7a4a00;
 }
+/* Fair queue: it is free, but the turn belongs to another shopper in line (same look as "held"); and the shopper's own turn (same look as "free"). */
+.sooch-queue {
+	background: #fff7e6;
+	border-color: #f59e0b;
+	color: #7a4a00;
+}
+.sooch-turn {
+	background: #ecfdf5;
+	border-color: #10b981;
+	color: #065f46;
+}
 .sooch-low {
 	background: #f1f5f9;
 	border-color: #94a3b8;

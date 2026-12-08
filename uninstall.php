@@ -27,6 +27,7 @@ wp_clear_scheduled_hook( 'sooch_cleanup' );
 wp_clear_scheduled_hook( 'sooch_flush' );
 
 global $wpdb;
-// Any option of ours that the list above does not name (for example the time of the last cleanup).
-$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like( 'sooch_' ) . '%' ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
-$wpdb->query( "DELETE FROM {$wpdb->postmeta} WHERE meta_key = '_sooch_hold'" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+// Any option or transient of ours that the list above does not name (for example the time of the last cleanup, cached plan, or queue hints).
+$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like( 'sooch_' ) . '%' ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
+$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s OR option_name LIKE %s", $wpdb->esc_like( '_transient_sooch_' ) . '%', $wpdb->esc_like( '_transient_timeout_sooch_' ) . '%' ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
+$wpdb->query( "DELETE FROM {$wpdb->postmeta} WHERE meta_key = '_sooch_hold'" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery

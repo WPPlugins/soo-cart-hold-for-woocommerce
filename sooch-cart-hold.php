@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SOO Cart Hold for WooCommerce
  * Description: Real cart holds with a live countdown, and a Second Chance alert for shoppers who find the item held. Never edits the stock count.
- * Version: 0.3.2
+ * Version: 0.4.0
  * Requires at least: 6.4
  * Requires PHP: 7.4
  * Requires Plugins: woocommerce
@@ -16,7 +16,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'SOOCH_VERSION', '0.3.2' );
+define( 'SOOCH_VERSION', '0.4.0' );
 define( 'SOOCH_FILE', __FILE__ );
 define( 'SOOCH_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SOOCH_URL', plugin_dir_url( __FILE__ ) );
@@ -64,6 +64,12 @@ add_action(
 		}
 	}
 );
+
+// Translation files bundled with the plugin: only the direct package has them (see build.sh). The WordPress.org package has
+// no such file and no languages folder; there, translations come from translate.wordpress.org.
+if ( file_exists( SOOCH_DIR . 'includes/bundled-translations.php' ) ) {
+	require_once SOOCH_DIR . 'includes/bundled-translations.php';
+}
 
 add_action(
 	'plugins_loaded',

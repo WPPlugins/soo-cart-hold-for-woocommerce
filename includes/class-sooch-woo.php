@@ -77,6 +77,22 @@ class SOOCH_Woo {
 	}
 
 	/**
+	 * Text for an add that the fair queue refused: it is the turn of another shopper.
+	 *
+	 * @param array $gate Answer of SOO Cloud.
+	 * @return string
+	 */
+	private static function queue_message( $gate ) {
+		$left = SOOCH_Holds::fmt( isset( $gate['wait'] ) ? (int) $gate['wait'] : 0 );
+		if ( ! empty( $gate['in_line'] ) && ! empty( $gate['position'] ) ) {
+			/* translators: 1: time left in the turn of another shopper, 2: place in line */
+			return sprintf( __( 'It is the turn of another shopper in line (%1$s left). You are number %2$d in line.', 'soo-cart-hold-for-woocommerce' ), $left, (int) $gate['position'] );
+		}
+		/* translators: %s: time left in the turn of another shopper */
+		return sprintf( __( 'It is the turn of another shopper in line (%s left). Please try again then.', 'soo-cart-hold-for-woocommerce' ), $left );
+	}
+
+	/**
 	 * Keep the guest session cookie so the hold follows the shopper.
 	 */
 	private static function ensure_cookie() {
@@ -114,7 +130,18 @@ class SOOCH_Woo {
 		$sid     = $sp->get_id();
 		$groups  = SOOCH_Holds::cart_groups();
 		$in_cart = isset( $groups[ $sid ] ) ? $groups[ $sid ]['qty'] : 0;
-		$res     = SOOCH_Holds::reserve( $sp, $holder, $in_cart + (int) $quantity );
+
+		// Fair queue (Pro): when a line may exist for this item, ask SOO Cloud whose turn it is. No answer in time, or any
+		// error: the shopper goes on (fail open). The local lock below still decides last, so this can never oversell.
+		if ( 0 === (int) $in_cart && false !== get_transient( 'sooch_qw_' . $sid ) && SOOCH_Connector::queue_enabled( false ) ) {
+			$gate = SOOCH_Connector::queue_gate( (string) $sid, $holder );
+			if ( is_array( $gate ) && empty( $gate['allow'] ) ) {
+				wc_add_notice( self::queue_message( $gate ), 'error' );
+				return false;
+			}
+		}
+
+		$res = SOOCH_Holds::reserve( $sp, $holder, $in_cart + (int) $quantity );
 
 		if ( $res['ok'] ) {
 			SOOCH_Holds::$touched[ $sid ] = true;
@@ -528,6 +555,10 @@ class SOOCH_Woo {
 			'pollUrl'    => $poll_url,
 			'pollKind'   => $poll_kind,
 			'ownerMap'   => (object) $owner_map,
+			// Fair queue (Pro): where the page of a waiting shopper asks for its place in line. Empty when the queue is off.
+			// The plan comes from the cache only: a page view never waits for SOO Cloud.
+			'queueUrl'   => SOOCH_Connector::queue_enabled( false ) ? SOOCH_Connector::queue_url() : '',
+			'siteId'     => SOOCH_Connector::queue_enabled( false ) ? SOOCH_Connector::site_id() : '',
 			'productId'  => $product_id,
 			'isVariable' => $is_variable,
 			'addUrl'     => $add_url,
@@ -550,6 +581,13 @@ class SOOCH_Woo {
 				'freeTitle'      => __( "It's free now!", 'soo-cart-hold-for-woocommerce' ),
 				'freeText'       => __( 'The item is available. Add it to your cart before it goes.', 'soo-cart-hold-for-woocommerce' ),
 				'addNow'         => __( 'Add to cart now', 'soo-cart-hold-for-woocommerce' ),
+				/* translators: %d: place in line */
+				'queueHeld'      => __( 'You are number %d in line.', 'soo-cart-hold-for-woocommerce' ),
+				/* translators: 1: time left in the turn of another shopper, 2: place in line */
+				'queueWait'      => __( 'The item is free, but it is the turn of another shopper in line (%1$s left). You are number %2$d in line.', 'soo-cart-hold-for-woocommerce' ),
+				'turnTitle'      => __( 'It is your turn!', 'soo-cart-hold-for-woocommerce' ),
+				/* translators: %s: time left to add the item */
+				'turnText'       => __( 'Add it to your cart within %s.', 'soo-cart-hold-for-woocommerce' ),
 			),
 		);
 

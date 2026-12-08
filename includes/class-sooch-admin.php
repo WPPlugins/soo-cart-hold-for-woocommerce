@@ -33,6 +33,9 @@ class SOOCH_Admin {
 			$text .= '<p>' . __( 'This shop is connected to SOO Cloud, a service run by Vietmoonlight Co., Ltd (PrestaSOO, Vietnam), with its server in Singapore. When a shopper holds an item or finds an item held, the shop sends SOO Cloud a pseudonymous shopper id (a one-way hash that stays the same for the same shopper in this shop), the product, the number of units, the times, the stock level and, when the hold became an order, the value of the held items. The shop does not send names, email addresses, postal addresses, phone numbers or payment data. SOO Cloud keeps this data for at most 90 days and deletes it when the shop disconnects. More information: https://cloud.prestasoo.com/privacy', 'soo-cart-hold-for-woocommerce' ) . '</p>';
 			if ( SOOCH_Connector::browser_polling() ) {
 				$text .= '<p>' . __( 'When a shopper waits for a held item, the browser of the shopper asks SOO Cloud whether the item is free. The request has the shop id and the product id, and no cookie. SOO Cloud and its network provider (Cloudflare) receive the IP address of the shopper, as any website does. SOO Cloud does not store it.', 'soo-cart-hold-for-woocommerce' ) . '</p>';
+				if ( SOOCH_Connector::queue_enabled( false ) ) {
+					$text .= '<p>' . __( 'This shop uses a fair queue: when an item that shoppers wait for becomes free, the first shopper in line has a short turn to add it. For this, the browser of a waiting shopper also sends SOO Cloud the pseudonymous shopper id and a signature, to get its place in line, and the shop asks SOO Cloud whose turn it is before it takes a hold. SOO Cloud keeps the turns for 30 days.', 'soo-cart-hold-for-woocommerce' ) . '</p>';
+				}
 			}
 		}
 		wp_add_privacy_policy_content( 'SOO Cart Hold', wp_kses_post( $text ) );
@@ -190,6 +193,13 @@ class SOOCH_Admin {
 			'disconnected_local' => array( 'warning', __( 'Disconnected here, but SOO Cloud could not confirm the deletion. Ask addons@prestasoo.com to delete the data.', 'soo-cart-hold-for-woocommerce' ) ),
 			'browser_on'         => array( 'success', __( 'Waiting shoppers now ask SOO Cloud directly. Tell your shoppers in your privacy policy (suggested text: Settings > Privacy).', 'soo-cart-hold-for-woocommerce' ) ),
 			'browser_off'        => array( 'success', __( 'Waiting shoppers ask your shop again.', 'soo-cart-hold-for-woocommerce' ) ),
+			'queue_on'           => array( 'success', __( 'The fair queue is on.', 'soo-cart-hold-for-woocommerce' ) ),
+			'queue_off'          => array( 'success', __( 'The fair queue is off.', 'soo-cart-hold-for-woocommerce' ) ),
+			'queue_needs_browser' => array( 'error', __( 'The fair queue needs the choice "Let the browsers of waiting shoppers ask SOO Cloud directly". Turn that on first.', 'soo-cart-hold-for-woocommerce' ) ),
+			'queue_not_in_plan'  => array( 'error', __( 'Your plan does not include the fair queue.', 'soo-cart-hold-for-woocommerce' ) ),
+			'trial_started'      => array( 'success', __( 'Your free 14-day trial of the Pro plan has started.', 'soo-cart-hold-for-woocommerce' ) ),
+			'trial_used'         => array( 'error', __( 'This shop address already had its free trial.', 'soo-cart-hold-for-woocommerce' ) ),
+			'trial_error'        => array( 'error', __( 'SOO Cloud could not start the trial. Try again later.', 'soo-cart-hold-for-woocommerce' ) ),
 		);
 		?>
 		<h2><?php esc_html_e( 'SOO Cloud (optional)', 'soo-cart-hold-for-woocommerce' ); ?></h2>
@@ -240,6 +250,18 @@ class SOOCH_Admin {
 					?>
 				</td></tr>
 				<tr><td><?php esc_html_e( 'Events waiting to be sent', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php echo esc_html( $pending ); ?></td></tr>
+				<?php $plan_row = SOOCH_Connector::plan(); ?>
+				<?php if ( is_array( $plan_row ) && ! empty( $plan_row['plan'] ) ) : ?>
+					<tr><td><?php esc_html_e( 'Plan', 'soo-cart-hold-for-woocommerce' ); ?></td><td>
+						<?php
+						echo esc_html( 'pro' === $plan_row['plan'] ? 'Pro' : 'Free' );
+						if ( 'pro' === $plan_row['plan'] && ! empty( $plan_row['until'] ) ) {
+							/* translators: %s: date the paid period or the trial ends */
+							echo esc_html( ' ' . sprintf( __( '(until %s)', 'soo-cart-hold-for-woocommerce' ), wp_date( get_option( 'date_format' ), (int) $plan_row['until'] ) ) );
+						}
+						?>
+					</td></tr>
+				<?php endif; ?>
 				<?php if ( ! is_wp_error( $report ) ) : ?>
 					<tr><td><strong><?php esc_html_e( 'Sales protected (another shopper was waiting for the same item)', 'soo-cart-hold-for-woocommerce' ); ?></strong></td><td><strong><?php echo esc_html( $report['protected']['count'] ); ?></strong> &middot; <?php echo wp_kses_post( wc_price( $report['protected']['value'] ) ); ?></td></tr>
 					<tr><td><?php esc_html_e( 'Shoppers who found an item held', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php echo esc_html( $report['waiters'] ); ?></td></tr>
@@ -257,6 +279,40 @@ class SOOCH_Admin {
 				<p class="description"><?php esc_html_e( 'When this is on, the browser of a shopper who waits for an item sends the shop id and the product id to SOO Cloud. SOO Cloud and its network provider (Cloudflare) receive the IP address of the shopper, as any website does. SOO Cloud does not store it. No cookie is used. Your shoppers must be told: the suggested text is under Settings > Privacy. When this is off, waiting shoppers ask your own shop.', 'soo-cart-hold-for-woocommerce' ); ?></p>
 				<?php submit_button( __( 'Save this choice', 'soo-cart-hold-for-woocommerce' ), 'secondary', 'sooch_cloud_browser_button', false ); ?>
 			</form>
+			<?php
+			// Fair queue (Pro plan). Shown only when SOO Cloud has released the feature.
+			$plan_data = SOOCH_Connector::plan();
+			$fq        = ( is_array( $plan_data ) && isset( $plan_data['features']['fair_queue'] ) ) ? $plan_data['features']['fair_queue'] : null;
+			if ( $fq && ! empty( $fq['released'] ) ) :
+				?>
+				<h3 style="margin-top:24px"><?php esc_html_e( 'Fair queue (Pro plan)', 'soo-cart-hold-for-woocommerce' ); ?></h3>
+				<?php if ( ! empty( $fq['available'] ) ) : ?>
+					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="max-width:760px">
+						<input type="hidden" name="action" value="sooch_cloud_queue" />
+						<?php wp_nonce_field( 'sooch_cloud_queue', 'sooch_nonce' ); ?>
+						<?php if ( 'yes' === get_option( 'sooch_queue', 'no' ) && ! SOOCH_Connector::browser_polling() ) : ?>
+							<p style="color:#b32d2e"><strong><?php esc_html_e( 'The fair queue is paused: the choice "Let the browsers of waiting shoppers ask SOO Cloud directly" is off.', 'soo-cart-hold-for-woocommerce' ); ?></strong></p>
+						<?php endif; ?>
+						<p><label><input type="checkbox" name="sooch_queue" value="1" <?php checked( 'yes', get_option( 'sooch_queue', 'no' ) ); ?> /> <strong><?php esc_html_e( 'Use the fair queue for items that shoppers wait for', 'soo-cart-hold-for-woocommerce' ); ?></strong></label></p>
+						<p class="description"><?php esc_html_e( 'When an item that shoppers wait for becomes free, the first shopper in line has a short turn to add it before the others can. Shoppers see their place in line. This needs the choice above (browsers of waiting shoppers ask SOO Cloud directly). If SOO Cloud does not answer in time, shoppers are let through and nothing is blocked. Stock and holds stay in your shop: the fair queue can never cause overselling.', 'soo-cart-hold-for-woocommerce' ); ?></p>
+						<p><label><?php esc_html_e( 'Length of a turn, in seconds (15 to 300):', 'soo-cart-hold-for-woocommerce' ); ?> <input type="number" name="sooch_queue_window" min="15" max="300" step="1" value="<?php echo esc_attr( SOOCH_Connector::queue_window() ); ?>" style="width:80px" /></label></p>
+						<?php submit_button( __( 'Save the fair queue choices', 'soo-cart-hold-for-woocommerce' ), 'secondary', 'sooch_cloud_queue_button', false ); ?>
+					</form>
+				<?php else : ?>
+					<p style="max-width:760px"><?php esc_html_e( 'The fair queue is a feature of the Pro plan. Your plan does not include it.', 'soo-cart-hold-for-woocommerce' ); ?></p>
+					<?php if ( ! empty( $plan_data['trial_available'] ) ) : ?>
+						<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="max-width:760px">
+							<input type="hidden" name="action" value="sooch_cloud_trial" />
+							<?php wp_nonce_field( 'sooch_cloud_trial', 'sooch_nonce' ); ?>
+							<p class="description"><?php esc_html_e( 'You can try the Pro plan free for 14 days. No card is needed. Each shop address can have one trial.', 'soo-cart-hold-for-woocommerce' ); ?></p>
+							<?php submit_button( __( 'Start the free 14-day trial', 'soo-cart-hold-for-woocommerce' ), 'primary', 'sooch_cloud_trial_button', false ); ?>
+						</form>
+					<?php endif; ?>
+					<?php if ( ! empty( $plan_data['upgrade_url'] ) ) : ?>
+						<p style="max-width:760px"><a class="button" href="<?php echo esc_url( $plan_data['upgrade_url'] ); ?>" target="_blank" rel="noopener"><?php esc_html_e( 'Upgrade to Pro', 'soo-cart-hold-for-woocommerce' ); ?></a></p>
+					<?php endif; ?>
+				<?php endif; ?>
+			<?php endif; ?>
 			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:12px">
 				<input type="hidden" name="action" value="sooch_cloud_disconnect" />
 				<?php wp_nonce_field( 'sooch_cloud_disconnect', 'sooch_nonce' ); ?>

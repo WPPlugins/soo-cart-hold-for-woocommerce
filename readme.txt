@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 8.0
 WC tested up to: 11.3
-Stable tag: 0.3.2
+Stable tag: 0.4.0
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -32,6 +32,10 @@ Connecting is your choice, and it is off until you do it (WooCommerce > Cart Hol
 
 * **Results:** how many sales your holds protected, how many shoppers waited, how many were told the item was free, how many came back, and the sales that Second Chance recovered.
 * **A lighter shop (a second choice, off until you turn it on):** shoppers who wait for an item ask SOO Cloud, not your server. Then you must tell your shoppers, as the section "External services" explains.
+
+= Optional: the Pro plan of SOO Cloud (fair queue) =
+
+The Pro plan is a subscription to a service that runs on our server. It is not a different plugin and nothing is locked in this plugin: everything above works without it. The first Pro feature is the **fair queue**: when an item that shoppers wait for becomes free, the first shopper in line has a short turn to add it before the others can. Shoppers see their place in line. If SOO Cloud does not answer in time, shoppers are let through and nothing is blocked. Stock and holds stay in your shop, so the fair queue can never cause overselling. It needs the choice "Let the browsers of waiting shoppers ask SOO Cloud directly". A 14-day free trial (no card required, once per shop address) can be started in WooCommerce > Cart Hold. See https://cloud.prestasoo.com/pricing for details.
 
 If SOO Cloud is down, nothing changes for your shoppers: holds, the countdown and checkout keep working, and the events wait in a local queue and are sent later. See "External services" below for exactly what is sent.
 
@@ -67,6 +71,8 @@ This plugin works without any external service. It contacts a service only if th
 * While connected, from the shop server, each time a hold starts, changes or ends, a shopper finds an item held, or the stock of a held product changes: a pseudonymous shopper id, the product id, the number of units, the times, the stock level, and, when a hold became an order, the value of the held items (price without tax times units). These events show which items are held and how many.
 * The shopper id is a one-way hash made in your shop. It stays the same for the same shopper in your shop, so it can link the actions of that shopper. Treat it as personal data. It is not an email address, a name or an account number.
 * Only if the owner turns on "Let the browsers of waiting shoppers ask SOO Cloud directly" (off by default): the browser of a shopper who waits for an item sends the shop id and the product id to SOO Cloud, to ask whether the item is free. No cookie is used. SOO Cloud and its network provider, Cloudflare, receive the IP address of the shopper, as any website does. SOO Cloud uses it only in memory, to limit abuse, and does not store it.
+* Once connected, the shop asks SOO Cloud for its plan (the shop id, signed). Nothing about shoppers is sent for this.
+* Only if the owner turns on the fair queue (Pro plan, and the browser choice above): before the shop takes a hold for an item that shoppers waited for, it asks SOO Cloud whose turn it is (the product id and the pseudonymous shopper id, signed). The page of a waiting shopper asks SOO Cloud for its place in line (the shop id, the product id, the pseudonymous shopper id and a signature made by the shop). No cookie is used. SOO Cloud keeps the turns for 30 days. The IP address is handled as described above.
 * Never sent: names, email addresses, postal addresses, phone numbers, payment data. Apart from the data above (the held product, its units and the value of the held items), nothing about the cart is sent.
 
 **Your shoppers:** the choice of the shop owner to connect does not replace information to shoppers. Tell your shoppers about SOO Cloud in your privacy policy. The plugin adds suggested text for it under Settings > Privacy. Whether the law that applies to you asks for more, for example consent, is a legal question for you.
@@ -128,6 +134,12 @@ No.
 
 == Changelog ==
 
+= 0.4.0 =
+* New: the fair queue, the first feature of the Pro plan of SOO Cloud. The first shopper in line has a short turn when an item becomes free. Shoppers see their place in line. Off by default, and only for shops on the Pro plan that also turned on the browser choice.
+* New: the plan of the shop and a 14-day free trial option (no card required, once per shop address) are shown in WooCommerce > Cart Hold.
+* Safe fallback: the fair queue never blocks when SOO Cloud is slow or down (fail open), and the local lock still decides last, so it cannot cause overselling.
+* Fix: uninstalling the plugin now also removes all plugin transients cleanly.
+
 = 0.3.2 =
 * Changed: WooCommerce is now a declared requirement ("Requires Plugins"). Translation files and the textdomain loading call were removed: translations come from translate.wordpress.org.
 * Changed: saving the per-product choice also checks that the user can edit that product.
@@ -153,6 +165,9 @@ No.
 * First prototype.
 
 == Upgrade Notice ==
+
+= 0.4.0 =
+Adds the optional fair queue (SOO Cloud Pro, with a free 14-day trial). Off by default; nothing changes unless you enable it.
 
 = 0.3.0 =
 Optional SOO Cloud connection. Nothing is sent unless you connect.

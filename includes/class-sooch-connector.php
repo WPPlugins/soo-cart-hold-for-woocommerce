@@ -34,12 +34,15 @@ class SOOCH_Connector {
 	public static function init() {
 		add_filter( 'cron_schedules', array( __CLASS__, 'schedules' ) ); // phpcs:ignore WordPress.WP.CronInterval.CronSchedulesInterval
 		add_action( 'sooch_flush', array( __CLASS__, 'flush' ) );
+		add_action( 'sooch_flush', array( __CLASS__, 'refresh_plan' ), 20 );
 		add_action( 'shutdown', array( __CLASS__, 'shutdown_flush' ), 20 );
 		add_action( 'woocommerce_product_set_stock', array( __CLASS__, 'on_stock' ) );
 		add_action( 'woocommerce_variation_set_stock', array( __CLASS__, 'on_stock' ) );
 		add_action( 'admin_post_sooch_cloud_connect', array( __CLASS__, 'handle_connect' ) );
 		add_action( 'admin_post_sooch_cloud_disconnect', array( __CLASS__, 'handle_disconnect' ) );
 		add_action( 'admin_post_sooch_cloud_browser', array( __CLASS__, 'handle_browser' ) );
+		add_action( 'admin_post_sooch_cloud_queue', array( __CLASS__, 'handle_queue' ) );
+		add_action( 'admin_post_sooch_cloud_trial', array( __CLASS__, 'handle_trial' ) );
 		if ( self::enabled() && ! wp_next_scheduled( 'sooch_flush' ) ) {
 			wp_schedule_event( time() + 60, 'sooch_minute', 'sooch_flush' );
 		}
@@ -189,9 +192,12 @@ class SOOCH_Connector {
 			$res     = self::request( 'POST', '/v1/sites/delete', '{}', 6 );
 			$deleted = ! is_wp_error( $res ) && 200 === (int) wp_remote_retrieve_response_code( $res );
 		}
-		foreach ( array( 'sooch_cloud_site', 'sooch_cloud_secret', 'sooch_cloud_enabled', 'sooch_cloud_last', 'sooch_cloud_browser' ) as $option ) {
+		foreach ( array( 'sooch_cloud_site', 'sooch_cloud_secret', 'sooch_cloud_enabled', 'sooch_cloud_last', 'sooch_cloud_browser', 'sooch_queue', 'sooch_queue_window' ) as $option ) {
 			delete_option( $option );
 		}
+		delete_transient( 'sooch_cloud_plan' );
+		delete_transient( 'sooch_cloud_plan_err' );
+		delete_transient( 'sooch_q_down' );
 		wp_clear_scheduled_hook( 'sooch_flush' );
 		global $wpdb;
 		$wpdb->query( 'DELETE FROM ' . SOOCH_Db::outbox() ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery
@@ -371,7 +377,191 @@ class SOOCH_Connector {
 		return $data;
 	}
 
+	// ---------------------------------------------------------------- plan and fair queue (Pro plan)
+	//
+	// The paid feature runs at SOO Cloud. The plugin only asks "which plan, which features", shows the choices, and asks
+	// SOO Cloud before it takes a hold ("is it this shopper's turn?"). Stock and holds stay in this shop, and the local
+	// lock decides last, so SOO Cloud can never cause overselling. If SOO Cloud does not answer in time, the shopper is
+	// let through (fail open).
+
+	/**
+	 * The plan of this shop at SOO Cloud. Cached for ten minutes; a failure is remembered for one minute so a slow
+	 * SOO Cloud never slows a page more than once. Null when not connected or when SOO Cloud did not answer.
+	 *
+	 * @param bool $fetch Ask SOO Cloud when the answer is not cached. False on a page view or an add to cart: use the cache only.
+	 * @return array|null
+	 */
+	public static function plan( $fetch = true ) {
+		if ( ! self::enabled() ) {
+			return null;
+		}
+		$cached = get_transient( 'sooch_cloud_plan' );
+		if ( is_array( $cached ) ) {
+			return $cached;
+		}
+		if ( ! $fetch || false !== get_transient( 'sooch_cloud_plan_err' ) ) {
+			return null;
+		}
+		$res = self::request( 'GET', '/v1/plan', '', 2 );
+		$data = is_wp_error( $res ) ? null : json_decode( wp_remote_retrieve_body( $res ), true );
+		if ( is_wp_error( $res ) || 200 !== (int) wp_remote_retrieve_response_code( $res ) || ! is_array( $data ) || ! isset( $data['plan'] ) ) {
+			set_transient( 'sooch_cloud_plan_err', 1, MINUTE_IN_SECONDS );
+			return null;
+		}
+		set_transient( 'sooch_cloud_plan', $data, 10 * MINUTE_IN_SECONDS );
+		return $data;
+	}
+
+	/**
+	 * Does the plan include this feature, and does SOO Cloud offer it today?
+	 *
+	 * @param string $name  Feature name, for example fair_queue.
+	 * @param bool   $fetch Ask SOO Cloud when the plan is not cached.
+	 * @return bool
+	 */
+	public static function feature_available( $name, $fetch = true ) {
+		$plan = self::plan( $fetch );
+		return is_array( $plan ) && ! empty( $plan['features'][ $name ]['available'] );
+	}
+
+	/**
+	 * Keep the plan cached while the fair queue is on, so a page or an add to cart never waits for SOO Cloud.
+	 * Runs with the one-minute job.
+	 */
+	public static function refresh_plan() {
+		if ( self::enabled() && 'yes' === get_option( 'sooch_queue', 'no' ) ) {
+			self::plan( true );
+		}
+	}
+
+	/**
+	 * Is the fair queue in use? It needs the connection, the browser choice (the page of a waiting shopper talks to SOO Cloud),
+	 * the owner's choice, and the Pro plan.
+	 *
+	 * @param bool $fetch Ask SOO Cloud when the plan is not cached. False on a page view or an add to cart.
+	 * @return bool
+	 */
+	public static function queue_enabled( $fetch = true ) {
+		return self::browser_polling() && 'yes' === get_option( 'sooch_queue', 'no' ) && self::feature_available( 'fair_queue', $fetch );
+	}
+
+	/**
+	 * Length of a turn in seconds, as the owner chose it.
+	 *
+	 * @return int
+	 */
+	public static function queue_window() {
+		return max( 15, min( 300, (int) get_option( 'sooch_queue_window', 60 ) ) );
+	}
+
+	/**
+	 * The proof, made with the secret of this shop, that a shopper may ask SOO Cloud about its place in line.
+	 *
+	 * @param string $ref    Stock owner id (the product id at SOO Cloud).
+	 * @param string $holder Shopper id.
+	 * @return string
+	 */
+	public static function queue_sig( $ref, $holder ) {
+		return substr( hash_hmac( 'sha256', 'q|' . $ref . '|' . $holder, (string) get_option( 'sooch_cloud_secret', '' ) ), 0, 32 );
+	}
+
+	/**
+	 * Address that the page of a waiting shopper asks for its place in line.
+	 *
+	 * @return string
+	 */
+	public static function queue_url() {
+		return self::base_url() . '/v1/queue/me';
+	}
+
+	/**
+	 * Ask SOO Cloud, before a hold is taken: may this shopper add this item now? Null means "no answer": let the shopper
+	 * through. After a failure the question is not asked again for 30 seconds.
+	 *
+	 * @param string $ref    Stock owner id.
+	 * @param string $holder Shopper id.
+	 * @return array|null
+	 */
+	public static function queue_gate( $ref, $holder ) {
+		if ( false !== get_transient( 'sooch_q_down' ) ) {
+			return null;
+		}
+		$path = '/v1/queue/gate?product=' . rawurlencode( (string) $ref ) . '&holder=' . rawurlencode( (string) $holder );
+		$res  = self::request( 'GET', $path, '', 0.4 );
+		if ( is_wp_error( $res ) || 200 !== (int) wp_remote_retrieve_response_code( $res ) ) {
+			set_transient( 'sooch_q_down', 1, 30 );
+			return null;
+		}
+		$data = json_decode( wp_remote_retrieve_body( $res ), true );
+		return ( is_array( $data ) && isset( $data['allow'] ) ) ? $data : null;
+	}
+
+	/**
+	 * Tell SOO Cloud how long a turn lasts.
+	 *
+	 * @return bool
+	 */
+	public static function push_queue_window() {
+		$res = self::request( 'POST', '/v1/queue/settings', wp_json_encode( array( 'window' => self::queue_window() ) ), 4 );
+		return ! is_wp_error( $res ) && 200 === (int) wp_remote_retrieve_response_code( $res );
+	}
+
 	// ---------------------------------------------------------------- admin actions
+
+	/**
+	 * Start the free trial of the Pro plan (14 days, no card, once per shop address). SOO Cloud decides.
+	 */
+	public static function handle_trial() {
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			wp_die( esc_html__( 'You cannot do this.', 'soo-cart-hold-for-woocommerce' ), 403 );
+		}
+		check_admin_referer( 'sooch_cloud_trial', 'sooch_nonce' );
+		$note = 'trial_error';
+		if ( self::enabled() ) {
+			$res  = self::request( 'POST', '/v1/trial', '{}', 5 );
+			$code = is_wp_error( $res ) ? 0 : (int) wp_remote_retrieve_response_code( $res );
+			$data = is_wp_error( $res ) ? array() : json_decode( wp_remote_retrieve_body( $res ), true );
+			if ( 200 === $code ) {
+				$note = 'trial_started';
+			} elseif ( 409 === $code && is_array( $data ) && ( isset( $data['error'] ) && 'trial_used' === $data['error'] ) ) {
+				$note = 'trial_used';
+			}
+		}
+		delete_transient( 'sooch_cloud_plan' );
+		delete_transient( 'sooch_cloud_plan_err' );
+		wp_safe_redirect( add_query_arg( array( 'page' => 'sooch', 'cloud' => $note ), admin_url( 'admin.php' ) ) );
+		exit;
+	}
+
+	/**
+	 * Save the fair queue choices.
+	 */
+	public static function handle_queue() {
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			wp_die( esc_html__( 'You cannot do this.', 'soo-cart-hold-for-woocommerce' ), 403 );
+		}
+		check_admin_referer( 'sooch_cloud_queue', 'sooch_nonce' );
+		delete_transient( 'sooch_cloud_plan' );
+		delete_transient( 'sooch_cloud_plan_err' );
+		// phpcs:disable WordPress.Security.NonceVerification.Missing -- checked above.
+		$want   = ! empty( $_POST['sooch_queue'] );
+		$window = isset( $_POST['sooch_queue_window'] ) ? absint( wp_unslash( $_POST['sooch_queue_window'] ) ) : 60;
+		// phpcs:enable
+		update_option( 'sooch_queue_window', max( 15, min( 300, $window ) ), false );
+		if ( $want && ! self::browser_polling() ) {
+			$note = 'queue_needs_browser';
+		} elseif ( $want && ! self::feature_available( 'fair_queue' ) ) {
+			$note = 'queue_not_in_plan';
+		} else {
+			update_option( 'sooch_queue', $want ? 'yes' : 'no', false );
+			$note = $want ? 'queue_on' : 'queue_off';
+			if ( $want ) {
+				self::push_queue_window();
+			}
+		}
+		wp_safe_redirect( add_query_arg( array( 'page' => 'sooch', 'cloud' => $note ), admin_url( 'admin.php' ) ) );
+		exit;
+	}
 
 	/**
 	 * Connect button.

@@ -622,6 +622,9 @@ class SOOCH_Holds {
 			return;
 		}
 		set_transient( $key, 1, 60 );
+		// A hint for the fair queue: someone waited for this item a moment ago, so a line may exist. Without it, an add
+		// to cart never asks SOO Cloud (no extra time for items nobody waits for).
+		set_transient( 'sooch_qw_' . $stock_id, 1, 15 * MINUTE_IN_SECONDS );
 		SOOCH_Connector::emit(
 			'waiter.seen',
 			array(
@@ -719,6 +722,14 @@ class SOOCH_Holds {
 					WC()->session->set_customer_session_cookie( true );
 				}
 				self::tell_cloud_waiting( $stock_id, $holder );
+					// Fair queue (Pro): give the page the proof it needs to ask SOO Cloud for its place in line.
+					if ( SOOCH_Connector::queue_enabled() ) {
+						$out['queue'] = array(
+							'product' => (string) $stock_id,
+							'holder'  => $holder,
+							'sig'     => SOOCH_Connector::queue_sig( (string) $stock_id, $holder ),
+						);
+					}
 			}
 			return $out;
 		}

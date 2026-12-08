@@ -28,7 +28,13 @@
 		fullAt: 0,
 		lightFails: 0,
 		skew: 0,             // light and full answers disagreed this many times in a row
-		noLightUntil: 0
+		noLightUntil: 0,
+		queue: null,         // fair queue (Pro): the proof the shop gave this page, to ask SOO Cloud for its place in line
+		qActive: false,      // the queue draws the notice and the add button
+		qTimer: null,
+		qFails: 0,
+		qPos: 0,             // place in line
+		qEnd: 0              // end of the turn (ours, or of the shopper before us)
 	};
 
 	function hasCart() {
@@ -193,7 +199,18 @@
 			} else {
 				html = s.single ? cfg.i18n.heldNoTime : cfg.i18n.heldManyNoTime;
 			}
+			if (s.qActive && s.qPos) {
+				html += ' ' + cfg.i18n.queueHeld.replace('%d', s.qPos);
+			}
 			s.notice.innerHTML = '<span class="sooch-ico">&#9203;</span><span>' + html + '</span>';
+		} else if (s.noticeKind === 'queue') {
+			html = cfg.i18n.queueWait.replace('%1$s', time((s.qEnd - Date.now()) / 1000)).replace('%2$d', s.qPos);
+			s.notice.innerHTML = '<span class="sooch-ico">&#9203;</span><span>' + html + '</span>';
+		} else if (s.noticeKind === 'turn') {
+			var tt = s.notice.querySelector('.sooch-turn-text');
+			if (tt) {
+				tt.innerHTML = cfg.i18n.turnText.replace('%s', time((s.qEnd - Date.now()) / 1000));
+			}
 		} else if (s.noticeKind === 'low') {
 			html = cfg.i18n.low.replace('%d', '<b>' + s.left + '</b>');
 			if (s.heldEnd) {
@@ -221,18 +238,8 @@
 		}
 	}
 
-	// Second Chance: the item was held, and now it is free.
-	function showFree() {
-		removeNotice();
-		var n = make('sooch-notice sooch-free');
-		var ico = doc.createElement('span');
-		ico.className = 'sooch-ico';
-		ico.innerHTML = '&#10003;';
-		var txt = doc.createElement('span');
-		txt.innerHTML = '<b>' + cfg.i18n.freeTitle + '</b> ' + cfg.i18n.freeText;
-		n.appendChild(ico);
-		n.appendChild(txt);
-
+	// The "Add to cart now" button of the green boxes.
+	function addNowButton() {
 		var btn = doc.createElement('a');
 		btn.className = 'sooch-btn';
 		btn.textContent = cfg.i18n.addNow;
@@ -245,12 +252,146 @@
 				clickThemeButton();
 			});
 		}
-		n.appendChild(btn);
+		return btn;
+	}
+
+	// Second Chance: the item was held, and now it is free.
+	function showFree() {
+		removeNotice();
+		var n = make('sooch-notice sooch-free');
+		var ico = doc.createElement('span');
+		ico.className = 'sooch-ico';
+		ico.innerHTML = '&#10003;';
+		var txt = doc.createElement('span');
+		txt.innerHTML = '<b>' + cfg.i18n.freeTitle + '</b> ' + cfg.i18n.freeText;
+		n.appendChild(ico);
+		n.appendChild(txt);
+		n.appendChild(addNowButton());
 
 		s.notice = n;
 		s.noticeKind = 'free';
 		placeNotice(n);
 		doc.title = '✓ ' + originalTitle;
+	}
+
+	// Fair queue: it is the turn of this shopper.
+	function showTurn() {
+		removeNotice();
+		var n = make('sooch-notice sooch-turn');
+		var ico = doc.createElement('span');
+		ico.className = 'sooch-ico';
+		ico.innerHTML = '&#10003;';
+		var txt = doc.createElement('span');
+		txt.innerHTML = '<b>' + cfg.i18n.turnTitle + '</b> <span class="sooch-turn-text"></span>';
+		n.appendChild(ico);
+		n.appendChild(txt);
+		n.appendChild(addNowButton());
+
+		s.notice = n;
+		s.noticeKind = 'turn';
+		placeNotice(n);
+		doc.title = '✓ ' + originalTitle;
+		paintNotice();
+	}
+
+	// ---------------------------------------------------------------- fair queue (Pro plan)
+	// A waiting shopper of a shop that uses the fair queue gets a proof from the shop. The page then asks SOO Cloud, every
+	// few seconds, for its place: "held" (number k in line), "queue" (free, but another shopper has the first turn),
+	// "turn" (your turn: add it now) or "open" (free for everyone). After three errors, or any other answer, this part
+	// steps aside and the page behaves as without a queue (fail open).
+
+	function qUrl() {
+		var q = s.queue;
+		return cfg.queueUrl + '?site=' + encodeURIComponent(cfg.siteId) + '&product=' + encodeURIComponent(q.product) +
+			'&holder=' + encodeURIComponent(q.holder) + '&sig=' + encodeURIComponent(q.sig) + '&_=' + Date.now();
+	}
+
+	function qStop() {
+		clearTimeout(s.qTimer);
+		s.qTimer = null;
+		s.queue = null;
+		s.qActive = false;
+		s.qPos = 0;
+		s.qEnd = 0;
+	}
+
+	function qSchedule(ms) {
+		clearTimeout(s.qTimer);
+		if (s.queue) {
+			s.qTimer = setTimeout(qPoll, ms * (doc.hidden ? 3 : 1));
+		}
+	}
+
+	function applyQueue(a) {
+		var st = a && a.state;
+		if (st === 'held') {
+			s.qActive = true;
+			s.qPos = parseInt(a.position, 10) || 0;
+			s.qEnd = 0;
+			if (a.free_in !== null && a.free_in !== undefined) {
+				s.heldEnd = Date.now() + a.free_in * 1000;
+			}
+			showKind('held');
+			lockButtons(true);
+			qSchedule(3000);
+		} else if (st === 'queue') {
+			s.qActive = true;
+			s.qPos = parseInt(a.position, 10) || 0;
+			s.qEnd = Date.now() + (a.turn_ends_in || 0) * 1000;
+			showKind('queue');
+			lockButtons(true);
+			qSchedule(3000);
+		} else if (st === 'turn') {
+			s.qActive = true;
+			s.qEnd = Date.now() + (a.ends_in || 0) * 1000;
+			if (s.noticeKind !== 'turn') {
+				showTurn();
+			}
+			lockButtons(false);
+			qSchedule(3000);
+		} else if (st === 'open') {
+			var was = s.qActive;
+			qStop();
+			if (was) {
+				lockButtons(false);
+				showFree();
+			}
+		} else {
+			// "off", or something we do not know: behave as without a queue.
+			qStop();
+			fullPoll();
+		}
+	}
+
+	function qPoll() {
+		if (!s.queue || !cfg.queueUrl) {
+			return;
+		}
+		fetch(qUrl(), { cache: 'no-store' })
+			.then(function (r) {
+				if (!r.ok) {
+					throw new Error('queue');
+				}
+				return r.json();
+			})
+			.then(function (a) {
+				s.qFails = 0;
+				applyQueue(a);
+			})
+			.catch(function () {
+				s.qFails++;
+				if (s.qFails >= 3) {
+					var was = s.qActive;
+					qStop();
+					if (was) {
+						removeNotice();
+						lockButtons(false);
+					}
+					fullPoll();
+					return;
+				}
+				qSchedule(3000);
+			});
 	}
 
 	// ---------------------------------------------------------------- apply an answer
@@ -270,6 +411,20 @@
 		s.other = d.other;
 		s.heldEnd = d.other && d.other.free_in !== null && d.other.free_in !== undefined ? Date.now() + d.other.free_in * 1000 : null;
 		s.expiredPoll = false;
+
+		// Fair queue: the shop gave this waiting page a proof; from now on SOO Cloud tells it its place in line.
+		if (d.queue && cfg.queueUrl && !s.queue) {
+			s.queue = d.queue;
+			s.qFails = 0;
+			qPoll();
+		}
+		if (s.queue && d.state === 'mine') {
+			qStop();
+		}
+		if (s.qActive) {
+			s.prev = d.state; // the queue draws the notice and the add button
+			return;
+		}
 
 		if (d.state === 'held') {
 			showKind('held');
@@ -401,12 +556,18 @@
 			if (v !== s.variation) {
 				s.variation = v;
 				s.prev = null;
+				qStop();
 				removeNotice();
 				lockButtons(false);
 				fullPoll();
 			}
 		}
-		if (s.heldEnd && Date.now() >= s.heldEnd && !s.expiredPoll) {
+		// Fair queue: a turn ended (ours or of the shopper before us): ask again at once.
+		if (s.queue && s.qEnd && Date.now() >= s.qEnd) {
+			s.qEnd = 0;
+			setTimeout(qPoll, 400);
+		}
+		if (s.heldEnd && Date.now() >= s.heldEnd && !s.expiredPoll && !s.qActive) {
 			s.expiredPoll = true;
 			setTimeout(fullPoll, 800);
 		}
