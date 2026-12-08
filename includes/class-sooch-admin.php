@@ -1,0 +1,364 @@
+<?php
+/**
+ * Admin: settings, live holds, results, release button, per-product override.
+ *
+ * @package SOOCH
+ */
+
+defined( 'ABSPATH' ) || exit;
+
+class SOOCH_Admin {
+
+	/**
+	 * Register hooks.
+	 */
+	public static function init() {
+		add_action( 'admin_menu', array( __CLASS__, 'menu' ) );
+		add_action( 'admin_init', array( __CLASS__, 'register' ) );
+		add_action( 'admin_post_sooch_release_all', array( __CLASS__, 'release_all' ) );
+		add_action( 'admin_init', array( __CLASS__, 'privacy_text' ) );
+		add_action( 'woocommerce_product_options_stock_fields', array( __CLASS__, 'product_field' ) );
+		add_action( 'woocommerce_process_product_meta', array( __CLASS__, 'save_product_field' ) );
+	}
+
+	/**
+	 * Suggested text for the privacy policy page.
+	 */
+	public static function privacy_text() {
+		if ( ! function_exists( 'wp_add_privacy_policy_content' ) ) {
+			return;
+		}
+		$text = '<p>' . __( 'When a shopper adds a low-stock item to the cart, SOO Cart Hold holds the units for a short time. It stores a pseudonymous shopper id (a hash), the units held, and the times, in the store database. A shopper who finds an item held gets a WooCommerce session cookie, so the page can tell them when the item is free. No email is sent. Rows are deleted after 90 days.', 'soo-cart-hold-for-woocommerce' ) . '</p>';
+		if ( SOOCH_Connector::enabled() ) {
+			$text .= '<p>' . __( 'This shop is connected to SOO Cloud, a service run by Vietmoonlight Co., Ltd (PrestaSOO, Vietnam), with its server in Singapore. When a shopper holds an item or finds an item held, the shop sends SOO Cloud a pseudonymous shopper id (a one-way hash that stays the same for the same shopper in this shop), the product, the number of units, the times, the stock level and, when the hold became an order, the value of the held items. The shop does not send names, email addresses, postal addresses, phone numbers or payment data. SOO Cloud keeps this data for at most 90 days and deletes it when the shop disconnects. More information: https://cloud.prestasoo.com/privacy', 'soo-cart-hold-for-woocommerce' ) . '</p>';
+			if ( SOOCH_Connector::browser_polling() ) {
+				$text .= '<p>' . __( 'When a shopper waits for a held item, the browser of the shopper asks SOO Cloud whether the item is free. The request has the shop id and the product id, and no cookie. SOO Cloud and its network provider (Cloudflare) receive the IP address of the shopper, as any website does. SOO Cloud does not store it.', 'soo-cart-hold-for-woocommerce' ) . '</p>';
+			}
+		}
+		wp_add_privacy_policy_content( 'SOO Cart Hold', wp_kses_post( $text ) );
+	}
+
+	/**
+	 * Add the page under WooCommerce.
+	 */
+	public static function menu() {
+		add_submenu_page( 'woocommerce', 'SOO Cart Hold', 'Cart Hold', 'manage_woocommerce', 'sooch', array( __CLASS__, 'render' ) );
+	}
+
+	/**
+	 * Register the options.
+	 */
+	public static function register() {
+		register_setting( 'sooch', 'sooch_enabled', array( 'sanitize_callback' => array( __CLASS__, 'yes_no' ), 'default' => 'yes' ) );
+		register_setting( 'sooch', 'sooch_ttl_minutes', array( 'sanitize_callback' => array( __CLASS__, 'clamp_ttl' ), 'default' => 15 ) );
+		register_setting( 'sooch', 'sooch_mode', array( 'sanitize_callback' => array( __CLASS__, 'mode' ), 'default' => SOOCH_Settings::MODE_LOW ) );
+		register_setting( 'sooch', 'sooch_threshold', array( 'sanitize_callback' => array( __CLASS__, 'at_least_one' ), 'default' => 5 ) );
+		register_setting( 'sooch', 'sooch_max_per_shopper', array( 'sanitize_callback' => 'absint', 'default' => 0 ) );
+		register_setting( 'sooch', 'sooch_use_poll_file', array( 'sanitize_callback' => array( __CLASS__, 'yes_no' ), 'default' => 'no' ) );
+	}
+
+	/**
+	 * Sanitize a yes/no value.
+	 *
+	 * @param mixed $value Value.
+	 * @return string
+	 */
+	public static function yes_no( $value ) {
+		return 'yes' === $value ? 'yes' : 'no';
+	}
+
+	/**
+	 * Hold time between 1 and 120 minutes.
+	 *
+	 * @param mixed $value Value.
+	 * @return int
+	 */
+	public static function clamp_ttl( $value ) {
+		return max( 1, min( 120, absint( $value ) ) );
+	}
+
+	/**
+	 * At least one.
+	 *
+	 * @param mixed $value Value.
+	 * @return int
+	 */
+	public static function at_least_one( $value ) {
+		return max( 1, absint( $value ) );
+	}
+
+	/**
+	 * Sanitize the mode.
+	 *
+	 * @param mixed $value Value.
+	 * @return string
+	 */
+	public static function mode( $value ) {
+		return in_array( $value, array( SOOCH_Settings::MODE_LOW, SOOCH_Settings::MODE_ALL, SOOCH_Settings::MODE_MARKED ), true ) ? $value : SOOCH_Settings::MODE_LOW;
+	}
+
+	/**
+	 * End every active hold.
+	 */
+	public static function release_all() {
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			wp_die( esc_html__( 'You cannot do this.', 'soo-cart-hold-for-woocommerce' ), 403 );
+		}
+		check_admin_referer( 'sooch_release_all', 'sooch_nonce' );
+		$count = SOOCH_Holds::release_all();
+		wp_safe_redirect( add_query_arg( array( 'page' => 'sooch', 'released' => $count ), admin_url( 'admin.php' ) ) );
+		exit;
+	}
+
+	/**
+	 * Per-product choice, in the Inventory tab.
+	 */
+	public static function product_field() {
+		woocommerce_wp_select(
+			array(
+				'id'          => '_sooch_hold',
+				'label'       => __( 'Cart hold', 'soo-cart-hold-for-woocommerce' ),
+				'description' => __( 'SOO Cart Hold: follow the store setting, always hold this item, or never hold it.', 'soo-cart-hold-for-woocommerce' ),
+				'desc_tip'    => true,
+				'options'     => array(
+					''    => __( 'Follow the store setting', 'soo-cart-hold-for-woocommerce' ),
+					'yes' => __( 'Always hold', 'soo-cart-hold-for-woocommerce' ),
+					'no'  => __( 'Never hold', 'soo-cart-hold-for-woocommerce' ),
+				),
+			)
+		);
+	}
+
+	/**
+	 * Save the per-product choice.
+	 *
+	 * @param int $post_id Product id.
+	 */
+	public static function save_product_field( $post_id ) {
+		if ( ! current_user_can( 'edit_product', $post_id ) ) {
+			return;
+		}
+		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- WooCommerce checks the nonce before this action.
+		$value = isset( $_POST['_sooch_hold'] ) ? sanitize_text_field( wp_unslash( $_POST['_sooch_hold'] ) ) : '';
+		$value = in_array( $value, array( 'yes', 'no' ), true ) ? $value : '';
+		$product = wc_get_product( $post_id );
+		if ( $product ) {
+			$product->update_meta_data( '_sooch_hold', $value );
+			$product->save_meta_data();
+		}
+	}
+
+	/**
+	 * Numbers for the results box (kept in this shop's database).
+	 *
+	 * @param int $days Window in days.
+	 * @return array
+	 */
+	public static function report( $days = 30 ) {
+		global $wpdb;
+		$since = time() - $days * DAY_IN_SECONDS;
+		$h     = SOOCH_Db::holds();
+
+		$sum = function ( $where ) use ( $wpdb, $h, $since ) {
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery
+			$row = $wpdb->get_row( $wpdb->prepare( "SELECT COUNT(*) c, COALESCE(SUM(qty),0) u, COALESCE(SUM(value),0) v FROM {$h} WHERE created >= %d AND {$where}", $since ), ARRAY_A );
+			return array(
+				'count' => (int) $row['c'],
+				'units' => (int) $row['u'],
+				'value' => (float) $row['v'],
+			);
+		};
+
+		return array(
+			'holds'   => $sum( '1=1' ),
+			'sales'   => $sum( "status = 'converted'" ),
+			'expired' => $sum( "(status = 'expired' OR (status = 'active' AND expires <= " . time() . '))' ),
+		);
+	}
+
+	/**
+	 * The box about SOO Cloud: connect, status, the numbers it measures, disconnect.
+	 */
+	private static function cloud_box() {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		$note = isset( $_GET['cloud'] ) ? sanitize_key( wp_unslash( $_GET['cloud'] ) ) : '';
+		$messages = array(
+			'connected'          => array( 'success', __( 'Connected to SOO Cloud.', 'soo-cart-hold-for-woocommerce' ) ),
+			'consent'            => array( 'error', __( 'Tick the box to agree before you connect.', 'soo-cart-hold-for-woocommerce' ) ),
+			'error'              => array( 'error', __( 'SOO Cloud did not accept the connection. Try again later.', 'soo-cart-hold-for-woocommerce' ) ),
+			'disconnected'       => array( 'success', __( 'Disconnected. SOO Cloud deleted the data of this shop.', 'soo-cart-hold-for-woocommerce' ) ),
+			'disconnected_local' => array( 'warning', __( 'Disconnected here, but SOO Cloud could not confirm the deletion. Ask addons@prestasoo.com to delete the data.', 'soo-cart-hold-for-woocommerce' ) ),
+			'browser_on'         => array( 'success', __( 'Waiting shoppers now ask SOO Cloud directly. Tell your shoppers in your privacy policy (suggested text: Settings > Privacy).', 'soo-cart-hold-for-woocommerce' ) ),
+			'browser_off'        => array( 'success', __( 'Waiting shoppers ask your shop again.', 'soo-cart-hold-for-woocommerce' ) ),
+		);
+		?>
+		<h2><?php esc_html_e( 'SOO Cloud (optional)', 'soo-cart-hold-for-woocommerce' ); ?></h2>
+		<?php if ( isset( $messages[ $note ] ) ) : ?>
+			<div class="notice notice-<?php echo esc_attr( $messages[ $note ][0] ); ?> is-dismissible"><p><?php echo esc_html( $messages[ $note ][1] ); ?></p></div>
+		<?php endif; ?>
+
+		<?php if ( ! SOOCH_Connector::enabled() ) : ?>
+			<p style="max-width:760px"><?php esc_html_e( 'Holding stock works on its own, without SOO Cloud. Connect to also get the numbers that show how many sales your holds protected and how many Second Chance recovered. After you connect, you can also let waiting shoppers ask SOO Cloud instead of your shop. That choice is off until you turn it on.', 'soo-cart-hold-for-woocommerce' ); ?></p>
+			<p style="max-width:760px"><strong><?php esc_html_e( 'What is sent when you connect:', 'soo-cart-hold-for-woocommerce' ); ?></strong> <?php esc_html_e( 'your site address and, from your shop server, events with a pseudonymous shopper id, product ids, units, times, stock levels, and the value of the held items when a hold became an order. The shopper id is a one-way hash made in your shop. It stays the same for the same shopper, so treat it as personal data. These events show which items are held. Never a name, email address, postal address, phone number or payment data. You can disconnect at any time, and SOO Cloud then deletes the data of your shop.', 'soo-cart-hold-for-woocommerce' ); ?></p>
+			<p style="max-width:760px">
+				<?php
+				echo wp_kses(
+					sprintf(
+						/* translators: 1: link to the terms of use, 2: link to the privacy policy */
+						esc_html__( 'Read the %1$s and the %2$s of SOO Cloud before you connect. Your connection does not replace information to your shoppers: tell them about SOO Cloud in your own privacy policy.', 'soo-cart-hold-for-woocommerce' ),
+						'<a href="https://cloud.prestasoo.com/terms" target="_blank" rel="noopener">' . esc_html__( 'terms of use', 'soo-cart-hold-for-woocommerce' ) . '</a>',
+						'<a href="https://cloud.prestasoo.com/privacy" target="_blank" rel="noopener">' . esc_html__( 'privacy policy', 'soo-cart-hold-for-woocommerce' ) . '</a>'
+					),
+					array( 'a' => array( 'href' => array(), 'target' => array(), 'rel' => array() ) )
+				);
+				?>
+			</p>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
+				<input type="hidden" name="action" value="sooch_cloud_connect" />
+				<?php wp_nonce_field( 'sooch_cloud_connect', 'sooch_nonce' ); ?>
+				<p><label><input type="checkbox" name="sooch_consent" value="1" /> <?php esc_html_e( 'I agree to send this data to SOO Cloud (operated by Vietmoonlight Co., Ltd), and I have read the terms of use and the privacy policy.', 'soo-cart-hold-for-woocommerce' ); ?></label></p>
+				<?php submit_button( __( 'Connect to SOO Cloud', 'soo-cart-hold-for-woocommerce' ), 'secondary', 'sooch_cloud_connect_button', false ); ?>
+			</form>
+		<?php else : ?>
+			<?php
+			$last    = (array) get_option( 'sooch_cloud_last', array() );
+			$pending = SOOCH_Connector::pending();
+			$report  = SOOCH_Connector::report( 30 );
+			?>
+			<table class="widefat striped" style="max-width:760px"><tbody>
+				<tr><td><?php esc_html_e( 'Status', 'soo-cart-hold-for-woocommerce' ); ?></td><td>
+					<?php
+					if ( empty( $last ) ) {
+						esc_html_e( 'Connected. Nothing sent yet.', 'soo-cart-hold-for-woocommerce' );
+					} elseif ( ! empty( $last['ok'] ) ) {
+						/* translators: %s: time since the last send */
+						echo esc_html( sprintf( __( 'Connected. Last sent %s ago.', 'soo-cart-hold-for-woocommerce' ), human_time_diff( (int) $last['time'] ) ) );
+					} else {
+						/* translators: 1: time since the failed send, 2: the error */
+						echo esc_html( sprintf( __( 'Could not send %1$s ago (%2$s). Events wait and are sent later; checkout is not affected.', 'soo-cart-hold-for-woocommerce' ), human_time_diff( (int) $last['time'] ), isset( $last['error'] ) ? $last['error'] : '' ) );
+					}
+					?>
+				</td></tr>
+				<tr><td><?php esc_html_e( 'Events waiting to be sent', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php echo esc_html( $pending ); ?></td></tr>
+				<?php if ( ! is_wp_error( $report ) ) : ?>
+					<tr><td><strong><?php esc_html_e( 'Sales protected (another shopper was waiting for the same item)', 'soo-cart-hold-for-woocommerce' ); ?></strong></td><td><strong><?php echo esc_html( $report['protected']['count'] ); ?></strong> &middot; <?php echo wp_kses_post( wc_price( $report['protected']['value'] ) ); ?></td></tr>
+					<tr><td><?php esc_html_e( 'Shoppers who found an item held', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php echo esc_html( $report['waiters'] ); ?></td></tr>
+					<tr><td><?php esc_html_e( 'Told "it is free now"', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php echo esc_html( $report['alerted'] ); ?></td></tr>
+					<tr><td><?php esc_html_e( 'Came back and took the item', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php echo esc_html( $report['recovered'] ); ?></td></tr>
+					<tr><td><strong><?php esc_html_e( 'Second Chance sales (orders)', 'soo-cart-hold-for-woocommerce' ); ?></strong></td><td><strong><?php echo esc_html( $report['second_chance_sales']['count'] ); ?></strong> &middot; <?php echo wp_kses_post( wc_price( $report['second_chance_sales']['value'] ) ); ?></td></tr>
+				<?php else : ?>
+					<tr><td><?php esc_html_e( 'Numbers', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php esc_html_e( 'SOO Cloud did not answer. Try again in a moment.', 'soo-cart-hold-for-woocommerce' ); ?></td></tr>
+				<?php endif; ?>
+			</tbody></table>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:16px;max-width:760px">
+				<input type="hidden" name="action" value="sooch_cloud_browser" />
+				<?php wp_nonce_field( 'sooch_cloud_browser', 'sooch_nonce' ); ?>
+				<p><label><input type="checkbox" name="sooch_browser" value="1" <?php checked( SOOCH_Connector::browser_polling() ); ?> /> <strong><?php esc_html_e( 'Let the browsers of waiting shoppers ask SOO Cloud directly (lightens your server)', 'soo-cart-hold-for-woocommerce' ); ?></strong></label></p>
+				<p class="description"><?php esc_html_e( 'When this is on, the browser of a shopper who waits for an item sends the shop id and the product id to SOO Cloud. SOO Cloud and its network provider (Cloudflare) receive the IP address of the shopper, as any website does. SOO Cloud does not store it. No cookie is used. Your shoppers must be told: the suggested text is under Settings > Privacy. When this is off, waiting shoppers ask your own shop.', 'soo-cart-hold-for-woocommerce' ); ?></p>
+				<?php submit_button( __( 'Save this choice', 'soo-cart-hold-for-woocommerce' ), 'secondary', 'sooch_cloud_browser_button', false ); ?>
+			</form>
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:12px">
+				<input type="hidden" name="action" value="sooch_cloud_disconnect" />
+				<?php wp_nonce_field( 'sooch_cloud_disconnect', 'sooch_nonce' ); ?>
+				<?php submit_button( __( 'Disconnect and delete my data at SOO Cloud', 'soo-cart-hold-for-woocommerce' ), 'secondary', 'sooch_cloud_disconnect_button', false ); ?>
+			</form>
+		<?php endif; ?>
+		<?php
+	}
+
+	/**
+	 * Draw the page.
+	 */
+	public static function render() {
+		global $wpdb;
+		$report = self::report( 30 );
+		$table  = SOOCH_Db::holds();
+		$live   = $wpdb->get_results( $wpdb->prepare( "SELECT * FROM {$table} WHERE status = 'active' AND expires > %d ORDER BY expires ASC LIMIT 50", time() ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared
+		?>
+		<div class="wrap">
+			<h1>SOO Cart Hold</h1>
+
+			<?php // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			if ( isset( $_GET['released'] ) ) : ?>
+				<div class="notice notice-success is-dismissible"><p><?php echo esc_html( sprintf( /* translators: %d: number of holds */ _n( '%d hold ended.', '%d holds ended.', absint( $_GET['released'] ), 'soo-cart-hold-for-woocommerce' ), absint( $_GET['released'] ) ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended ?></p></div>
+			<?php endif; ?>
+
+			<h2><?php esc_html_e( 'Results, last 30 days', 'soo-cart-hold-for-woocommerce' ); ?></h2>
+			<table class="widefat striped" style="max-width:760px">
+				<tbody>
+					<tr><td><?php esc_html_e( 'Holds taken', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php echo esc_html( $report['holds']['count'] ); ?></td></tr>
+					<tr><td><?php esc_html_e( 'Holds that became orders', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php echo esc_html( $report['sales']['count'] ); ?> (<?php echo esc_html( $report['sales']['units'] ); ?> <?php esc_html_e( 'units', 'soo-cart-hold-for-woocommerce' ); ?>) &middot; <?php echo wp_kses_post( wc_price( $report['sales']['value'] ) ); ?></td></tr>
+					<tr><td><?php esc_html_e( 'Holds that ended without an order', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php echo esc_html( $report['expired']['count'] ); ?></td></tr>
+				</tbody>
+			</table>
+
+			<?php self::cloud_box(); ?>
+
+			<h2><?php esc_html_e( 'Settings', 'soo-cart-hold-for-woocommerce' ); ?></h2>
+			<form method="post" action="options.php">
+				<?php settings_fields( 'sooch' ); ?>
+				<table class="form-table" role="presentation">
+					<tr>
+						<th scope="row"><?php esc_html_e( 'Holds', 'soo-cart-hold-for-woocommerce' ); ?></th>
+						<td><label><input type="checkbox" name="sooch_enabled" value="yes" <?php checked( 'yes', get_option( 'sooch_enabled', 'yes' ) ); ?> /> <?php esc_html_e( 'Hold items when they go in the cart', 'soo-cart-hold-for-woocommerce' ); ?></label></td>
+					</tr>
+					<tr>
+						<th scope="row"><label for="sooch_ttl_minutes"><?php esc_html_e( 'Hold time (minutes)', 'soo-cart-hold-for-woocommerce' ); ?></label></th>
+						<td><input type="number" min="1" max="120" id="sooch_ttl_minutes" name="sooch_ttl_minutes" value="<?php echo esc_attr( SOOCH_Settings::ttl() / 60 ); ?>" /></td>
+					</tr>
+					<tr>
+						<th scope="row"><?php esc_html_e( 'Which items', 'soo-cart-hold-for-woocommerce' ); ?></th>
+						<td>
+							<select name="sooch_mode">
+								<option value="low" <?php selected( SOOCH_Settings::mode(), 'low' ); ?>><?php esc_html_e( 'Items with low stock', 'soo-cart-hold-for-woocommerce' ); ?></option>
+								<option value="all" <?php selected( SOOCH_Settings::mode(), 'all' ); ?>><?php esc_html_e( 'All items that manage stock', 'soo-cart-hold-for-woocommerce' ); ?></option>
+								<option value="marked" <?php selected( SOOCH_Settings::mode(), 'marked' ); ?>><?php esc_html_e( 'Only items I mark (product, Inventory tab)', 'soo-cart-hold-for-woocommerce' ); ?></option>
+							</select>
+						</td>
+					</tr>
+					<tr>
+						<th scope="row"><label for="sooch_threshold"><?php esc_html_e( 'Low stock means', 'soo-cart-hold-for-woocommerce' ); ?></label></th>
+						<td><input type="number" min="1" id="sooch_threshold" name="sooch_threshold" value="<?php echo esc_attr( SOOCH_Settings::threshold() ); ?>" /> <?php esc_html_e( 'units or fewer', 'soo-cart-hold-for-woocommerce' ); ?></td>
+					</tr>
+					<tr>
+						<th scope="row"><label for="sooch_max_per_shopper"><?php esc_html_e( 'Most units one shopper can hold', 'soo-cart-hold-for-woocommerce' ); ?></label></th>
+						<td><input type="number" min="0" id="sooch_max_per_shopper" name="sooch_max_per_shopper" value="<?php echo esc_attr( SOOCH_Settings::max_per_shopper() ); ?>" /> <?php esc_html_e( '0 means no limit. Use a limit for drops, so one shopper cannot hold everything.', 'soo-cart-hold-for-woocommerce' ); ?></td>
+					</tr>
+					<?php if ( is_file( SOOCH_DIR . 'poll.php' ) ) : ?>
+					<tr>
+						<th scope="row"><?php esc_html_e( 'Advanced', 'soo-cart-hold-for-woocommerce' ); ?></th>
+						<td><label><input type="checkbox" name="sooch_use_poll_file" value="yes" <?php checked( 'yes', get_option( 'sooch_use_poll_file', 'no' ) ); ?> /> <?php esc_html_e( 'Use the fastest status file (poll.php). It answers waiting shoppers without loading any plugin. Turn it on only if your site keeps the standard folder layout.', 'soo-cart-hold-for-woocommerce' ); ?></label></td>
+					</tr>
+					<?php endif; ?>
+				</table>
+				<?php submit_button(); ?>
+			</form>
+
+			<h2><?php esc_html_e( 'Holds right now', 'soo-cart-hold-for-woocommerce' ); ?></h2>
+			<?php if ( empty( $live ) ) : ?>
+				<p><?php esc_html_e( 'No active holds.', 'soo-cart-hold-for-woocommerce' ); ?></p>
+			<?php else : ?>
+				<table class="widefat striped" style="max-width:760px">
+					<thead><tr><th><?php esc_html_e( 'Item', 'soo-cart-hold-for-woocommerce' ); ?></th><th><?php esc_html_e( 'Units', 'soo-cart-hold-for-woocommerce' ); ?></th><th><?php esc_html_e( 'Ends in', 'soo-cart-hold-for-woocommerce' ); ?></th><th><?php esc_html_e( 'Shopper', 'soo-cart-hold-for-woocommerce' ); ?></th></tr></thead>
+					<tbody>
+					<?php foreach ( $live as $row ) : ?>
+						<tr>
+							<td><?php echo esc_html( get_the_title( (int) $row->stock_id ) ); ?></td>
+							<td><?php echo esc_html( (int) $row->qty ); ?></td>
+							<td><?php echo esc_html( SOOCH_Holds::fmt( (int) $row->expires - time() ) ); ?></td>
+							<td><code><?php echo esc_html( substr( $row->holder, 0, 8 ) ); ?></code></td>
+						</tr>
+					<?php endforeach; ?>
+					</tbody>
+				</table>
+			<?php endif; ?>
+
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:16px">
+				<input type="hidden" name="action" value="sooch_release_all" />
+				<?php wp_nonce_field( 'sooch_release_all', 'sooch_nonce' ); ?>
+				<?php submit_button( __( 'Release all holds now', 'soo-cart-hold-for-woocommerce' ), 'secondary', 'sooch_release_all_button', false ); ?>
+			</form>
+		</div>
+		<?php
+	}
+}

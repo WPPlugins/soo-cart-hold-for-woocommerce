@@ -1,0 +1,78 @@
+/* The bar sits at the top of the page and pushes the content down. It never covers the header. */
+.sooch-bar {
+	display: block;
+	padding: 10px 16px;
+	background: #0f766e;
+	color: #fff;
+	font: 600 15px/1.4 -apple-system, "Segoe UI", system-ui, sans-serif;
+	text-align: center;
+}
+.sooch-bar-ended {
+	background: #b45309;
+}
+.sooch-notice {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	margin: 0 0 16px;
+	padding: 12px 16px;
+	border: 1px solid;
+	border-radius: 10px;
+	font: 500 15px/1.4 -apple-system, "Segoe UI", system-ui, sans-serif;
+}
+.sooch-held {
+	background: #fff7e6;
+	border-color: #f59e0b;
+	color: #7a4a00;
+}
+.sooch-low {
+	background: #f1f5f9;
+	border-color: #94a3b8;
+	color: #334155;
+}
+.sooch-free {
+	background: #ecfdf5;
+	border-color: #10b981;
+	color: #065f46;
+}
+.sooch-ico {
+	font-size: 20px;
+}
+.sooch-btn {
+	margin-left: auto;
+	padding: 8px 14px;
+	border-radius: 8px;
+	background: #059669;
+	color: #fff !important;
+	font-weight: 700;
+	text-decoration: none;
+	white-space: nowrap;
+}
+.sooch-floating {
+	position: fixed;
+	right: 16px;
+	bottom: 16px;
+	z-index: 99998;
+	max-width: 360px;
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+/* While an item is held by another shopper, "1 in stock" would mislead, and the add button is off. */
+body.sooch-is-held .stock,
+body.sooch-is-held .wc-block-components-product-stock-indicator,
+body.sooch-is-held .wp-block-woocommerce-product-stock-indicator {
+	display: none;
+}
+.sooch-disabled {
+	opacity: 0.45;
+	cursor: not-allowed;
+}
+@media (max-width: 480px) {
+	.sooch-notice {
+		flex-wrap: wrap;
+	}
+	.sooch-btn {
+		margin-left: 0;
+		width: 100%;
+		text-align: center;
+	}
+}

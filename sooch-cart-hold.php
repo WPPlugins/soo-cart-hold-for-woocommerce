@@ -1,0 +1,83 @@
+<?php
+/**
+ * Plugin Name: SOO Cart Hold for WooCommerce
+ * Description: Real cart holds with a live countdown, and a Second Chance alert for shoppers who find the item held. Never edits the stock count.
+ * Version: 0.3.2
+ * Requires at least: 6.4
+ * Requires PHP: 7.4
+ * Requires Plugins: woocommerce
+ * Author: PrestaSOO
+ * License: GPLv2 or later
+ * Text Domain: soo-cart-hold-for-woocommerce
+ * WC requires at least: 8.0
+ *
+ * @package SOOCH
+ */
+
+defined( 'ABSPATH' ) || exit;
+
+define( 'SOOCH_VERSION', '0.3.2' );
+define( 'SOOCH_FILE', __FILE__ );
+define( 'SOOCH_DIR', plugin_dir_path( __FILE__ ) );
+define( 'SOOCH_URL', plugin_dir_url( __FILE__ ) );
+
+require_once SOOCH_DIR . 'includes/class-sooch-light.php';
+
+// Light status check: answer now, before WordPress loads the theme, WooCommerce and the plugins after this one.
+// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read only, no personal data.
+if ( isset( $_GET['sooch_light'] ) && ! is_admin() ) {
+	SOOCH_Light::answer();
+}
+
+require_once SOOCH_DIR . 'includes/class-sooch-db.php';
+require_once SOOCH_DIR . 'includes/class-sooch-settings.php';
+require_once SOOCH_DIR . 'includes/class-sooch-connector.php';
+require_once SOOCH_DIR . 'includes/class-sooch-holds.php';
+require_once SOOCH_DIR . 'includes/class-sooch-woo.php';
+require_once SOOCH_DIR . 'includes/class-sooch-ajax.php';
+require_once SOOCH_DIR . 'includes/class-sooch-admin.php';
+
+register_activation_hook(
+	__FILE__,
+	function () {
+		SOOCH_Db::install();
+		if ( ! wp_next_scheduled( 'sooch_cleanup' ) ) {
+			wp_schedule_event( time() + 300, 'hourly', 'sooch_cleanup' );
+		}
+	}
+);
+
+register_deactivation_hook(
+	__FILE__,
+	function () {
+		wp_clear_scheduled_hook( 'sooch_cleanup' );
+		wp_clear_scheduled_hook( 'sooch_flush' );
+	}
+);
+
+add_action(
+	'before_woocommerce_init',
+	function () {
+		if ( class_exists( '\Automattic\WooCommerce\Utilities\FeaturesUtil' ) ) {
+			\Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility( 'custom_order_tables', SOOCH_FILE, true );
+			\Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility( 'cart_checkout_blocks', SOOCH_FILE, true );
+		}
+	}
+);
+
+add_action(
+	'plugins_loaded',
+	function () {
+		if ( ! class_exists( 'WooCommerce' ) ) {
+			return;
+		}
+		SOOCH_Db::maybe_install();
+		if ( ! wp_next_scheduled( 'sooch_cleanup' ) ) {
+			wp_schedule_event( time() + 300, 'hourly', 'sooch_cleanup' );
+		}
+		SOOCH_Connector::init();
+		SOOCH_Woo::init();
+		SOOCH_Ajax::init();
+		SOOCH_Admin::init();
+	}
+);
