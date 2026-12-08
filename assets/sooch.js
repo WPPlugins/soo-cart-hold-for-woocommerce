@@ -8,8 +8,10 @@
 
 	var doc = document;
 	var originalTitle = doc.title;
+	var MAX_IDLE_MS = 15 * 60 * 1000;
 	var s = {
 		prev: null,          // last state seen for the product on this page
+		guarded: true,       // whether the product is guarded by hold rules
 		variation: 0,        // selected variation id
 		bar: null,
 		barEnd: null,
@@ -22,14 +24,15 @@
 		left: 0,
 		timer: null,
 		expiredPoll: false,
-		mode: 'full',        // 'light' for a shopper who waits: a cheap check, no WooCommerce load
+		mode: 'full',        // 'light' for a waiting shopper: cheap check, no WooCommerce load
 		code: 0,             // 0 open, 1 low, 2 held, as last seen
 		nextLight: 0,
 		fullAt: 0,
 		lightFails: 0,
 		skew: 0,             // light and full answers disagreed this many times in a row
 		noLightUntil: 0,
-		queue: null,         // fair queue (Pro): the proof the shop gave this page, to ask SOO Cloud for its place in line
+		lastActive: Date.now(),
+		queue: null,         // fair queue (Pro): short-lived signed proof from the shop
 		qActive: false,      // the queue draws the notice and the add button
 		qTimer: null,
 		qFails: 0,
@@ -62,8 +65,59 @@
 		return n;
 	}
 
-	function time(sec) {
-		return '<b>' + fmt(sec) + '</b>';
+	// Render a translated template safely using DOM nodes only (never innerHTML with translated strings).
+	function appendFormatted(parent, template, replacements) {
+		var str = String(template || '');
+		var tokens = Object.keys(replacements || {});
+		if (!tokens.length) {
+			parent.appendChild(doc.createTextNode(str));
+			return;
+		}
+		var idx = 0;
+		while (idx < str.length) {
+			var bestPos = -1;
+			var bestTok = null;
+			for (var i = 0; i < tokens.length; i++) {
+				var p = str.indexOf(tokens[i], idx);
+				if (p !== -1 && (bestPos === -1 || p < bestPos)) {
+					bestPos = p;
+					bestTok = tokens[i];
+				}
+			}
+			if (bestPos === -1) {
+				parent.appendChild(doc.createTextNode(str.slice(idx)));
+				break;
+			}
+			if (bestPos > idx) {
+				parent.appendChild(doc.createTextNode(str.slice(idx, bestPos)));
+			}
+			var val = replacements[bestTok];
+			if (val && typeof val === 'object' && val.bold) {
+				var b = doc.createElement('b');
+				b.textContent = String(val.bold);
+				parent.appendChild(b);
+			} else {
+				parent.appendChild(doc.createTextNode(String(val)));
+			}
+			idx = bestPos + bestTok.length;
+		}
+	}
+
+	function clearNode(el) {
+		while (el.firstChild) {
+			el.removeChild(el.firstChild);
+		}
+	}
+
+	function setNoticeContent(el, iconChar, buildText) {
+		clearNode(el);
+		var ico = doc.createElement('span');
+		ico.className = 'sooch-ico';
+		ico.textContent = iconChar;
+		var txt = doc.createElement('span');
+		buildText(txt);
+		el.appendChild(ico);
+		el.appendChild(txt);
 	}
 
 	// ---------------------------------------------------------------- page elements
@@ -146,7 +200,8 @@
 		if (!s.bar || !s.barEnd || s.bar.classList.contains('sooch-bar-ended')) {
 			return;
 		}
-		s.bar.innerHTML = cfg.i18n.reserved.replace('%s', time((s.barEnd - Date.now()) / 1000));
+		clearNode(s.bar);
+		appendFormatted(s.bar, cfg.i18n.reserved, { '%s': { bold: fmt((s.barEnd - Date.now()) / 1000) } });
 	}
 
 	function setBar(info) {
@@ -192,31 +247,46 @@
 		if (!s.notice) {
 			return;
 		}
-		var html = '';
 		if (s.noticeKind === 'held') {
-			if (s.heldEnd) {
-				html = (s.single ? cfg.i18n.held : cfg.i18n.heldMany).replace('%s', time((s.heldEnd - Date.now()) / 1000));
-			} else {
-				html = s.single ? cfg.i18n.heldNoTime : cfg.i18n.heldManyNoTime;
-			}
-			if (s.qActive && s.qPos) {
-				html += ' ' + cfg.i18n.queueHeld.replace('%d', s.qPos);
-			}
-			s.notice.innerHTML = '<span class="sooch-ico">&#9203;</span><span>' + html + '</span>';
+			setNoticeContent(s.notice, '\u23F3', function (txt) {
+				if (s.heldEnd) {
+					var tpl = s.single ? cfg.i18n.held : cfg.i18n.heldMany;
+					appendFormatted(txt, tpl, { '%s': { bold: fmt((s.heldEnd - Date.now()) / 1000) } });
+				} else {
+					txt.appendChild(doc.createTextNode(s.single ? cfg.i18n.heldNoTime : cfg.i18n.heldManyNoTime));
+				}
+				if (s.qActive && s.qPos) {
+					txt.appendChild(doc.createTextNode(' '));
+					appendFormatted(txt, cfg.i18n.queueHeld, { '%d': String(s.qPos) });
+				}
+			});
 		} else if (s.noticeKind === 'queue') {
-			html = cfg.i18n.queueWait.replace('%1$s', time((s.qEnd - Date.now()) / 1000)).replace('%2$d', s.qPos);
-			s.notice.innerHTML = '<span class="sooch-ico">&#9203;</span><span>' + html + '</span>';
+			setNoticeContent(s.notice, '\u23F3', function (txt) {
+				appendFormatted(txt, cfg.i18n.queueWait, {
+					'%1$s': { bold: fmt((s.qEnd - Date.now()) / 1000) },
+					'%2$d': String(s.qPos)
+				});
+			});
 		} else if (s.noticeKind === 'turn') {
 			var tt = s.notice.querySelector('.sooch-turn-text');
 			if (tt) {
-				tt.innerHTML = cfg.i18n.turnText.replace('%s', time((s.qEnd - Date.now()) / 1000));
+				clearNode(tt);
+				appendFormatted(tt, cfg.i18n.turnText, { '%s': { bold: fmt((s.qEnd - Date.now()) / 1000) } });
 			}
 		} else if (s.noticeKind === 'low') {
-			html = cfg.i18n.low.replace('%d', '<b>' + s.left + '</b>');
-			if (s.heldEnd) {
-				html += ' ' + time((s.heldEnd - Date.now()) / 1000);
-			}
-			s.notice.innerHTML = '<span class="sooch-ico">&#8505;</span><span>' + html + '</span>';
+			setNoticeContent(s.notice, '\u2139', function (txt) {
+				appendFormatted(txt, cfg.i18n.low, { '%d': { bold: String(s.left) } });
+				if (s.heldEnd) {
+					txt.appendChild(doc.createTextNode(' '));
+					var b = doc.createElement('b');
+					b.textContent = fmt((s.heldEnd - Date.now()) / 1000);
+					txt.appendChild(b);
+				}
+			});
+		} else if (s.noticeKind === 'soldout') {
+			setNoticeContent(s.notice, '\u2139', function (txt) {
+				txt.appendChild(doc.createTextNode(cfg.i18n.soldout || 'This item is now sold out.'));
+			});
 		}
 	}
 
@@ -261,9 +331,12 @@
 		var n = make('sooch-notice sooch-free');
 		var ico = doc.createElement('span');
 		ico.className = 'sooch-ico';
-		ico.innerHTML = '&#10003;';
+		ico.textContent = '\u2713';
 		var txt = doc.createElement('span');
-		txt.innerHTML = '<b>' + cfg.i18n.freeTitle + '</b> ' + cfg.i18n.freeText;
+		var titleB = doc.createElement('b');
+		titleB.textContent = cfg.i18n.freeTitle;
+		txt.appendChild(titleB);
+		txt.appendChild(doc.createTextNode(' ' + cfg.i18n.freeText));
 		n.appendChild(ico);
 		n.appendChild(txt);
 		n.appendChild(addNowButton());
@@ -271,7 +344,7 @@
 		s.notice = n;
 		s.noticeKind = 'free';
 		placeNotice(n);
-		doc.title = '✓ ' + originalTitle;
+		doc.title = '\u2713 ' + originalTitle;
 	}
 
 	// Fair queue: it is the turn of this shopper.
@@ -280,9 +353,15 @@
 		var n = make('sooch-notice sooch-turn');
 		var ico = doc.createElement('span');
 		ico.className = 'sooch-ico';
-		ico.innerHTML = '&#10003;';
+		ico.textContent = '\u2713';
 		var txt = doc.createElement('span');
-		txt.innerHTML = '<b>' + cfg.i18n.turnTitle + '</b> <span class="sooch-turn-text"></span>';
+		var titleB = doc.createElement('b');
+		titleB.textContent = cfg.i18n.turnTitle;
+		var turnSpan = doc.createElement('span');
+		turnSpan.className = 'sooch-turn-text';
+		txt.appendChild(titleB);
+		txt.appendChild(doc.createTextNode(' '));
+		txt.appendChild(turnSpan);
 		n.appendChild(ico);
 		n.appendChild(txt);
 		n.appendChild(addNowButton());
@@ -290,20 +369,23 @@
 		s.notice = n;
 		s.noticeKind = 'turn';
 		placeNotice(n);
-		doc.title = '✓ ' + originalTitle;
+		doc.title = '\u2713 ' + originalTitle;
 		paintNotice();
 	}
 
 	// ---------------------------------------------------------------- fair queue (Pro plan)
-	// A waiting shopper of a shop that uses the fair queue gets a proof from the shop. The page then asks SOO Cloud, every
-	// few seconds, for its place: "held" (number k in line), "queue" (free, but another shopper has the first turn),
-	// "turn" (your turn: add it now) or "open" (free for everyone). After three errors, or any other answer, this part
-	// steps aside and the page behaves as without a queue (fail open).
+	// A waiting shopper of a shop that uses the fair queue gets a short-lived signed proof from the shop.
+	// The page asks SOO Cloud every few seconds for its place: "held", "queue", "turn", or "open".
+	// After three errors, or any unknown/full/off answer, it falls back cleanly to standard behavior (fail open).
 
 	function qUrl() {
 		var q = s.queue;
-		return cfg.queueUrl + '?site=' + encodeURIComponent(cfg.siteId) + '&product=' + encodeURIComponent(q.product) +
-			'&holder=' + encodeURIComponent(q.holder) + '&sig=' + encodeURIComponent(q.sig) + '&_=' + Date.now();
+		var u = cfg.queueUrl + '?site=' + encodeURIComponent(cfg.siteId) + '&product=' + encodeURIComponent(q.product) +
+			'&holder=' + encodeURIComponent(q.holder) + '&sig=' + encodeURIComponent(q.sig);
+		if (q.exp) {
+			u += '&exp=' + encodeURIComponent(q.exp);
+		}
+		return u;
 	}
 
 	function qStop() {
@@ -317,9 +399,14 @@
 
 	function qSchedule(ms) {
 		clearTimeout(s.qTimer);
-		if (s.queue) {
-			s.qTimer = setTimeout(qPoll, ms * (doc.hidden ? 3 : 1));
+		if (!s.queue) {
+			return;
 		}
+		if (Date.now() - s.lastActive > MAX_IDLE_MS && doc.hidden) {
+			return;
+		}
+		var jitter = 0.85 + Math.random() * 0.3;
+		s.qTimer = setTimeout(qPoll, Math.round(ms * jitter * (doc.hidden ? 3 : 1)));
 	}
 
 	function applyQueue(a) {
@@ -353,11 +440,11 @@
 			var was = s.qActive;
 			qStop();
 			if (was) {
-				lockButtons(false);
-				showFree();
+				// Confirm with the shop before showing "It's free now!" so sold-out items never show a false alert.
+				fullPoll();
 			}
 		} else {
-			// "off", or something we do not know: behave as without a queue.
+			// "off", "full", or unknown: behave as without a queue.
 			qStop();
 			fullPoll();
 		}
@@ -407,10 +494,28 @@
 			return;
 		}
 
+		s.guarded = d.guarded !== false;
 		s.single = !!d.single;
 		s.other = d.other;
 		s.heldEnd = d.other && d.other.free_in !== null && d.other.free_in !== undefined ? Date.now() + d.other.free_in * 1000 : null;
 		s.expiredPoll = false;
+
+		if (d.state === 'soldout' || d.soldout) {
+			qStop();
+			lockButtons(false);
+			if (s.prev === 'held' || s.noticeKind === 'held' || s.noticeKind === 'queue' || s.noticeKind === 'turn') {
+				showKind('soldout');
+			} else {
+				removeNotice();
+			}
+			s.prev = 'soldout';
+			return;
+		}
+
+		// Two-step cookie verification: the shop set a WooCommerce session cookie on this first held check; re-check once to register as a real waiting shopper.
+		if (d.session_init && d.state === 'held') {
+			setTimeout(fullPoll, 1200);
+		}
 
 		// Fair queue: the shop gave this waiting page a proof; from now on SOO Cloud tells it its place in line.
 		if (d.queue && cfg.queueUrl && !s.queue) {
@@ -438,7 +543,7 @@
 				showKind('low');
 			} else if (s.prev === 'held' || d.was_waiting) {
 				showFree();
-			} else if (s.noticeKind === 'held' || s.noticeKind === 'low') {
+			} else if (s.noticeKind === 'held' || s.noticeKind === 'low' || s.noticeKind === 'soldout') {
 				removeNotice();
 			}
 		}
@@ -446,12 +551,18 @@
 	}
 
 	// ---------------------------------------------------------------- polling
-	// Full check: WooCommerce session, holds, our own bar. Light check: one small file, no cookies,
-	// only "is this item held?". A waiting shopper uses light checks and a full check once a minute.
+	// Full check: WooCommerce session, holds, our own bar. Light check: only when waiting on a held item (or local low-stock).
+	// When browser polling to SOO Cloud is enabled, ONLY shoppers waiting on a held item contact SOO Cloud.
 
 	function schedule() {
-		// A page with no product and no hold needs no more checks.
+		// Stop polling if no product and no hold, if product is unguarded/soldout and no hold, or if tab was idle > 15 min.
 		if (!cfg.productId && !s.barEnd) {
+			return;
+		}
+		if (cfg.productId && !s.guarded && s.prev !== 'mine' && !s.barEnd) {
+			return;
+		}
+		if (Date.now() - s.lastActive > MAX_IDLE_MS && s.prev !== 'held' && !s.barEnd) {
 			return;
 		}
 		var wait;
@@ -473,7 +584,13 @@
 	function chooseMode(d) {
 		s.code = codeOf(d.state);
 		var heldByUs = d.state === 'held' && d.other && d.other.free_in !== null && d.other.free_in !== undefined;
-		s.mode = cfg.pollUrl && cfg.productId && s.lightFails < 3 && Date.now() >= s.noLightUntil && (d.state === 'open' || d.state === 'low' || heldByUs) ? 'light' : 'full';
+		var canLight = cfg.pollUrl && cfg.productId && s.lightFails < 3 && Date.now() >= s.noLightUntil;
+		if (cfg.pollKind === 'cloud') {
+			// Privacy & efficiency: only browsers of shoppers actually waiting on a held item call SOO Cloud.
+			s.mode = canLight && heldByUs ? 'light' : 'full';
+		} else {
+			s.mode = canLight && s.guarded && (d.state === 'low' || heldByUs) ? 'light' : 'full';
+		}
 	}
 
 	function fullPoll() {
@@ -496,16 +613,16 @@
 	function lightUrl() {
 		var sep = cfg.pollUrl.indexOf('?') > -1 ? '&' : '?';
 		if (cfg.pollKind === 'cloud') {
-			// SOO Cloud keys the item by its stock owner (the parent when variations share stock).
+			// No cache-buster on SOO Cloud /v1/light so Cloudflare's 2-second edge cache absorbs bursts.
 			var owner = (cfg.ownerMap && cfg.ownerMap[s.variation]) || cfg.productId;
-			return cfg.pollUrl + sep + 'product=' + owner + '&_=' + Date.now();
+			return cfg.pollUrl + sep + 'product=' + owner;
 		}
 		return cfg.pollUrl + sep + 'product_id=' + cfg.productId + '&variation_id=' + s.variation + '&_=' + Date.now();
 	}
 
 	function lightPoll() {
 		clearTimeout(s.timer);
-		fetch(lightUrl(), { cache: 'no-store' })
+		fetch(lightUrl(), { cache: cfg.pollKind === 'cloud' ? 'default' : 'no-store' })
 			.then(function (r) {
 				if (!r.ok) {
 					throw new Error('light');
@@ -516,8 +633,6 @@
 				s.lightFails = 0;
 				s.nextLight = j.n || cfg.pollHeld;
 				if (j.s !== s.code) {
-					// Something changed: ask the full endpoint what it means. If the two keep disagreeing (SOO Cloud
-					// is a little behind), stop using the light answer for a minute instead of asking every time.
 					s.skew++;
 					if (s.skew >= 3) {
 						s.skew = 0;
@@ -556,20 +671,21 @@
 			if (v !== s.variation) {
 				s.variation = v;
 				s.prev = null;
+				s.guarded = true;
 				qStop();
 				removeNotice();
 				lockButtons(false);
 				fullPoll();
 			}
 		}
-		// Fair queue: a turn ended (ours or of the shopper before us): ask again at once.
+		// Fair queue: a turn ended (ours or of the shopper before us): ask again with small jitter to avoid herds.
 		if (s.queue && s.qEnd && Date.now() >= s.qEnd) {
 			s.qEnd = 0;
-			setTimeout(qPoll, 400);
+			setTimeout(qPoll, Math.round(400 + Math.random() * 600));
 		}
 		if (s.heldEnd && Date.now() >= s.heldEnd && !s.expiredPoll && !s.qActive) {
 			s.expiredPoll = true;
-			setTimeout(fullPoll, 800);
+			setTimeout(fullPoll, Math.round(800 + Math.random() * 500));
 		}
 		if (s.barEnd && Date.now() >= s.barEnd) {
 			barEnded();
@@ -577,8 +693,20 @@
 		}
 	}, 1000);
 
+	// Track activity so abandoned tabs stop polling after 15 minutes and wake cleanly on return.
+	function markActive() {
+		var wasIdle = Date.now() - s.lastActive > MAX_IDLE_MS;
+		s.lastActive = Date.now();
+		if (wasIdle && (cfg.productId || s.barEnd)) {
+			fullPoll();
+		}
+	}
+	doc.addEventListener('pointerdown', markActive, { passive: true });
+	doc.addEventListener('keydown', markActive, { passive: true });
+
 	// Cart changes made by scripts: look again soon.
 	function soon() {
+		s.lastActive = Date.now();
 		setTimeout(fullPoll, 1200);
 	}
 	doc.body.addEventListener('wc-blocks_added_to_cart', soon);
@@ -593,6 +721,7 @@
 	}
 	doc.addEventListener('visibilitychange', function () {
 		if (!doc.hidden && (cfg.productId || s.barEnd)) {
+			s.lastActive = Date.now();
 			fullPoll();
 		}
 	});

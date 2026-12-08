@@ -93,6 +93,24 @@ class SOOCH_Woo {
 	}
 
 	/**
+	 * Ask SOO Cloud fair queue gate when a line may exist for this stock owner.
+	 * Returns null when allowed (or fail-open), or the refusal gate array when blocked.
+	 *
+	 * @param int    $sid    Stock owner id.
+	 * @param string $holder Shopper id.
+	 * @return array|null
+	 */
+	private static function check_queue_gate( $sid, $holder ) {
+		if ( false !== get_transient( 'sooch_qw_' . $sid ) && SOOCH_Connector::queue_enabled( false ) ) {
+			$gate = SOOCH_Connector::queue_gate( (string) $sid, $holder );
+			if ( is_array( $gate ) && empty( $gate['allow'] ) ) {
+				return $gate;
+			}
+		}
+		return null;
+	}
+
+	/**
 	 * Keep the guest session cookie so the hold follows the shopper.
 	 */
 	private static function ensure_cookie() {
@@ -128,14 +146,19 @@ class SOOCH_Woo {
 		}
 
 		$sid     = $sp->get_id();
+		$gate    = self::check_queue_gate( $sid, $holder );
+		if ( null !== $gate ) {
+			wc_add_notice( self::queue_message( $gate ), 'error' );
+			return false;
+		}
 		$groups  = SOOCH_Holds::cart_groups();
 		$in_cart = isset( $groups[ $sid ] ) ? $groups[ $sid ]['qty'] : 0;
 
-		// Fair queue (Pro): when a line may exist for this item, ask SOO Cloud whose turn it is. No answer in time, or any
-		// error: the shopper goes on (fail open). The local lock below still decides last, so this can never oversell.
-		if ( 0 === (int) $in_cart && false !== get_transient( 'sooch_qw_' . $sid ) && SOOCH_Connector::queue_enabled( false ) ) {
-			$gate = SOOCH_Connector::queue_gate( (string) $sid, $holder );
-			if ( is_array( $gate ) && empty( $gate['allow'] ) ) {
+		// Fair queue (Pro): when a line may exist for this item, ask SOO Cloud whose turn it is (400 ms fail-open).
+		// The local lock below still decides last, so this can never oversell.
+		if ( 0 === (int) $in_cart ) {
+			$gate = self::check_queue_gate( $sid, $holder );
+			if ( null !== $gate ) {
 				wc_add_notice( self::queue_message( $gate ), 'error' );
 				return false;
 			}
@@ -181,6 +204,11 @@ class SOOCH_Woo {
 		}
 
 		$sid     = $sp->get_id();
+		$gate    = self::check_queue_gate( $sid, $holder );
+		if ( null !== $gate ) {
+			wc_add_notice( self::queue_message( $gate ), 'error' );
+			return false;
+		}
 		$groups  = SOOCH_Holds::cart_groups();
 		$in_cart = isset( $groups[ $sid ] ) ? $groups[ $sid ]['qty'] : 0;
 		$total   = $in_cart - $old + (int) $quantity;
@@ -222,6 +250,10 @@ class SOOCH_Woo {
 		}
 
 		$sid    = $sp->get_id();
+		$gate   = self::check_queue_gate( $sid, $holder );
+		if ( null !== $gate ) {
+			return new WP_Error( 'sooch_queue', self::queue_message( $gate ) );
+		}
 		$groups = SOOCH_Holds::cart_groups();
 		$others = ( isset( $groups[ $sid ] ) ? $groups[ $sid ]['qty'] : 0 ) - $old; // Units of this stock owner in other lines.
 		$res    = SOOCH_Holds::reserve( $sp, $holder, $others + (int) $quantity );
@@ -250,6 +282,12 @@ class SOOCH_Woo {
 				SOOCH_Holds::shrink_to( $sp->get_id(), $holder, $qty );
 			}
 			return array( 'ok' => true, 'available' => $qty );
+		}
+		if ( ! $mine && $qty > 0 ) {
+			$gate = self::check_queue_gate( $sp->get_id(), $holder );
+			if ( null !== $gate ) {
+				return array( 'ok' => false, 'reason' => 'held', 'available' => 0, 'others' => 1, 'wc' => 0 );
+			}
 		}
 		return SOOCH_Holds::reserve( $sp, $holder, $qty );
 	}
@@ -588,6 +626,7 @@ class SOOCH_Woo {
 				'turnTitle'      => __( 'It is your turn!', 'soo-cart-hold-for-woocommerce' ),
 				/* translators: %s: time left to add the item */
 				'turnText'       => __( 'Add it to your cart within %s.', 'soo-cart-hold-for-woocommerce' ),
+				'soldout'        => __( 'This item is now sold out.', 'soo-cart-hold-for-woocommerce' ),
 			),
 		);
 

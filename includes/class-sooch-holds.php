@@ -313,6 +313,77 @@ class SOOCH_Holds {
 	// ---------------------------------------------------------------- writes
 
 	/**
+	 * One-way hash of the client IP address for short-lived rate-limit transients (never stored in clear).
+	 *
+	 * @return string
+	 */
+	private static function client_ip_hash() {
+		$ip = '';
+		if ( class_exists( 'WC_Geolocation' ) && method_exists( 'WC_Geolocation', 'get_ip_address' ) ) {
+			$ip = (string) WC_Geolocation::get_ip_address();
+		} elseif ( ! empty( $_SERVER['REMOTE_ADDR'] ) ) {
+			$ip = sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) );
+		}
+		return '' !== $ip ? substr( hash_hmac( 'sha256', 'ip|' . $ip, wp_salt( 'nonce' ) ), 0, 16 ) : '';
+	}
+
+	/**
+	 * Limit how many new holds an anonymous IP can create per hour to stop bots locking low-stock items.
+	 *
+	 * @param string $holder Shopper id.
+	 * @return bool
+	 */
+	private static function ip_hold_allowed( $holder ) {
+		if ( is_user_logged_in() ) {
+			return true;
+		}
+		$iph = self::client_ip_hash();
+		if ( '' === $iph ) {
+			return true;
+		}
+		$key   = 'sooch_iph_' . $iph;
+		$state = get_transient( $key );
+		if ( ! is_array( $state ) ) {
+			$state = array( 'n' => 0 );
+		}
+		$limit = (int) apply_filters( 'sooch_max_holds_per_ip_hour', 20 );
+		if ( $limit > 0 && $state['n'] >= $limit ) {
+			return false;
+		}
+		$state['n']++;
+		set_transient( $key, $state, HOUR_IN_SECONDS );
+		return true;
+	}
+
+	/**
+	 * Limit how many distinct waiting shoppers one IP can register per product per hour.
+	 *
+	 * @param int    $stock_id Stock owner id.
+	 * @param string $holder   Shopper id.
+	 * @return bool
+	 */
+	private static function ip_waiter_allowed( $stock_id, $holder ) {
+		$iph = self::client_ip_hash();
+		if ( '' === $iph ) {
+			return true;
+		}
+		$key  = 'sooch_ipw_' . md5( $stock_id . '|' . $iph );
+		$list = get_transient( $key );
+		if ( ! is_array( $list ) ) {
+			$list = array();
+		}
+		if ( in_array( $holder, $list, true ) ) {
+			return true;
+		}
+		if ( count( $list ) >= 5 ) {
+			return false;
+		}
+		$list[] = $holder;
+		set_transient( $key, $list, HOUR_IN_SECONDS );
+		return true;
+	}
+
+	/**
 	 * Take or resize the hold of a shopper so it covers $want units in total, if that many are free.
 	 * An existing hold keeps its end time. A new hold starts the clock.
 	 *
@@ -345,6 +416,10 @@ class SOOCH_Holds {
 			}
 			if ( $want > $available ) {
 				return array( 'ok' => false, 'reason' => 'held', 'available' => max( 0, $available ), 'others' => $others, 'wc' => $wc );
+			}
+
+			if ( ! self::my_hold( $stock_id, $holder ) && $want > 0 && ! self::ip_hold_allowed( $holder ) ) {
+				return array( 'ok' => false, 'reason' => 'busy', 'available' => max( 0, $available ), 'others' => $others, 'wc' => $wc );
 			}
 
 			self::write_hold( $sp, $holder, $want );
@@ -394,6 +469,7 @@ class SOOCH_Holds {
 				'value'    => (float) wc_get_price_excluding_tax( $sp ) * (int) $qty,
 			)
 		);
+		set_transient( 'sooch_recent_' . $stock_id, 1, DAY_IN_SECONDS );
 		SOOCH_Connector::emit(
 			'hold.created',
 			array(
@@ -494,7 +570,9 @@ class SOOCH_Holds {
 		if ( ! SOOCH_Connector::enabled() ) {
 			return;
 		}
-		$product = wc_get_product( (int) $row->stock_id );
+		$stock_id = (int) $row->stock_id;
+		set_transient( 'sooch_recent_' . $stock_id, 1, DAY_IN_SECONDS );
+		$product = wc_get_product( $stock_id );
 		$data    = array(
 			'hold_ref' => (string) $row->id,
 			'status'   => $status,
@@ -504,7 +582,29 @@ class SOOCH_Holds {
 		}
 		if ( 'converted' === $status ) {
 			$data['order_ref'] = (string) $order_id;
-			$data['value']     = (float) $row->value;
+			$value             = (float) $row->value;
+			$stock_reduced     = false;
+			if ( $order_id && function_exists( 'wc_get_order' ) ) {
+				$order = wc_get_order( $order_id );
+				if ( $order instanceof WC_Order ) {
+					$stock_reduced = (bool) $order->get_data_store()->get_stock_reduced( $order_id );
+					$order_val     = 0.0;
+					foreach ( $order->get_items() as $item ) {
+						if ( ! $item instanceof WC_Order_Item_Product ) {
+							continue;
+						}
+						$iprod = $item->get_product();
+						if ( $iprod && (int) $iprod->get_stock_managed_by_id() === $stock_id ) {
+							$order_val += (float) $item->get_subtotal();
+						}
+					}
+					if ( $order_val > 0 ) {
+						$value = $order_val;
+					}
+				}
+			}
+			$data['value']         = $value;
+			$data['stock_reduced'] = $stock_reduced;
 		}
 		SOOCH_Connector::emit( 'hold.ended', $data );
 	}
@@ -659,7 +759,9 @@ class SOOCH_Holds {
 
 		$out = array(
 			'enabled'     => SOOCH_Settings::enabled(),
+			'guarded'     => false,
 			'state'       => 'open',
+			'soldout'     => false,
 			'bar'         => null,
 			'my'          => null,
 			'other'       => null,
@@ -682,14 +784,34 @@ class SOOCH_Holds {
 			return $out;
 		}
 
-		$product = wc_get_product( $variation_id ? $variation_id : $product_id );
-		if ( ! $product || 'publish' !== get_post_status( $product_id ) ) {
+		if ( 'publish' !== get_post_status( $product_id ) ) {
 			return $out; // Deleted, in the trash, or a draft: there is nothing to hold.
 		}
+		if ( $variation_id ) {
+			$product = wc_get_product( $variation_id );
+			if ( ! $product || ! $product->is_type( 'variation' ) || (int) $product->get_parent_id() !== (int) $product_id || 'publish' !== get_post_status( $variation_id ) ) {
+				return $out;
+			}
+		} else {
+			$product = wc_get_product( $product_id );
+			if ( ! $product ) {
+				return $out;
+			}
+		}
 		$sp = self::stock_product( $product );
-		if ( ! $sp || ! self::is_guarded( $sp ) ) {
+		if ( ! $sp ) {
 			return $out;
 		}
+		// Sold-out product (stock <= 0, no backorders): tell the browser clearly so it never shows "It's free now!".
+		if ( $sp->managing_stock() && 'no' === $sp->get_backorders() && null !== $sp->get_stock_quantity() && (int) $sp->get_stock_quantity() <= 0 ) {
+			$out['state']   = 'soldout';
+			$out['soldout'] = true;
+			return $out;
+		}
+		if ( ! self::is_guarded( $sp ) ) {
+			return $out;
+		}
+		$out['guarded'] = true;
 
 		$stock_id = $sp->get_id();
 		$stock    = (int) $sp->get_stock_quantity();
@@ -715,21 +837,28 @@ class SOOCH_Holds {
 				'qty'     => $others + $wc,
 				'free_in' => 0 === $wc ? self::next_free_in( $stock_id, $holder ) : null,
 			);
-			// Connected to SOO Cloud: tell it a shopper found this item held. A visitor without a cart has no WooCommerce
-			// session cookie, so every request would look like a new shopper. Give a waiting shopper a stable session.
+			// Connected to SOO Cloud: tell it a shopper found this item held. Require an established WooCommerce session
+			// cookie before recording a waiter or issuing a queue signature, so cookie-less bots cannot flood the queue.
 			if ( SOOCH_Connector::enabled() ) {
-				if ( WC()->session && method_exists( WC()->session, 'has_session' ) && ! WC()->session->has_session() ) {
-					WC()->session->set_customer_session_cookie( true );
-				}
-				self::tell_cloud_waiting( $stock_id, $holder );
-					// Fair queue (Pro): give the page the proof it needs to ask SOO Cloud for its place in line.
+				$had_session = WC()->session && method_exists( WC()->session, 'has_session' ) && WC()->session->has_session();
+				if ( ! $had_session ) {
+					if ( WC()->session && method_exists( WC()->session, 'set_customer_session_cookie' ) ) {
+						WC()->session->set_customer_session_cookie( true );
+					}
+					$out['session_init'] = true;
+				} elseif ( self::ip_waiter_allowed( $stock_id, $holder ) ) {
+					self::tell_cloud_waiting( $stock_id, $holder );
+					// Fair queue (Pro): give the page a short-lived signed proof (15 min) to ask SOO Cloud for its place in line.
 					if ( SOOCH_Connector::queue_enabled() ) {
+						$exp          = time() + 900;
 						$out['queue'] = array(
 							'product' => (string) $stock_id,
 							'holder'  => $holder,
-							'sig'     => SOOCH_Connector::queue_sig( (string) $stock_id, $holder ),
+							'exp'     => $exp,
+							'sig'     => SOOCH_Connector::queue_sig( (string) $stock_id, $holder, $exp ),
 						);
 					}
+				}
 			}
 			return $out;
 		}

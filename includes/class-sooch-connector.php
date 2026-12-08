@@ -17,7 +17,7 @@ defined( 'ABSPATH' ) || exit;
 
 class SOOCH_Connector {
 
-	const BATCH     = 50;
+	const BATCH     = 100;
 	const MAX_AGE   = DAY_IN_SECONDS;
 	const MAX_TRIES = 20;
 
@@ -33,11 +33,12 @@ class SOOCH_Connector {
 	 */
 	public static function init() {
 		add_filter( 'cron_schedules', array( __CLASS__, 'schedules' ) ); // phpcs:ignore WordPress.WP.CronInterval.CronSchedulesInterval
-		add_action( 'sooch_flush', array( __CLASS__, 'flush' ) );
+		add_action( 'sooch_flush', array( __CLASS__, 'cron_flush' ) );
 		add_action( 'sooch_flush', array( __CLASS__, 'refresh_plan' ), 20 );
 		add_action( 'shutdown', array( __CLASS__, 'shutdown_flush' ), 20 );
 		add_action( 'woocommerce_product_set_stock', array( __CLASS__, 'on_stock' ) );
 		add_action( 'woocommerce_variation_set_stock', array( __CLASS__, 'on_stock' ) );
+		add_action( 'woocommerce_reduce_order_stock', array( __CLASS__, 'on_order_stock_reduced' ) );
 		add_action( 'admin_post_sooch_cloud_connect', array( __CLASS__, 'handle_connect' ) );
 		add_action( 'admin_post_sooch_cloud_disconnect', array( __CLASS__, 'handle_disconnect' ) );
 		add_action( 'admin_post_sooch_cloud_browser', array( __CLASS__, 'handle_browser' ) );
@@ -187,21 +188,31 @@ class SOOCH_Connector {
 	 * @return bool Did SOO Cloud confirm the deletion.
 	 */
 	public static function disconnect() {
-		$deleted = false;
+		$deleted    = false;
+		$active_sub = false;
 		if ( '' !== self::site_id() && '' !== (string) get_option( 'sooch_cloud_secret', '' ) ) {
 			$res     = self::request( 'POST', '/v1/sites/delete', '{}', 6 );
 			$deleted = ! is_wp_error( $res ) && 200 === (int) wp_remote_retrieve_response_code( $res );
+			if ( $deleted ) {
+				$body       = json_decode( wp_remote_retrieve_body( $res ), true );
+				$active_sub = is_array( $body ) && ! empty( $body['active_subscription'] );
+			}
 		}
 		foreach ( array( 'sooch_cloud_site', 'sooch_cloud_secret', 'sooch_cloud_enabled', 'sooch_cloud_last', 'sooch_cloud_browser', 'sooch_queue', 'sooch_queue_window' ) as $option ) {
 			delete_option( $option );
 		}
 		delete_transient( 'sooch_cloud_plan' );
 		delete_transient( 'sooch_cloud_plan_err' );
+		delete_transient( 'sooch_cloud_report' );
+		delete_transient( 'sooch_cloud_report_err' );
 		delete_transient( 'sooch_q_down' );
 		wp_clear_scheduled_hook( 'sooch_flush' );
 		global $wpdb;
 		$wpdb->query( 'DELETE FROM ' . SOOCH_Db::outbox() ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery
-		return $deleted;
+		return array(
+			'deleted'             => $deleted,
+			'active_subscription' => $active_sub,
+		);
 	}
 
 	// ---------------------------------------------------------------- events
@@ -236,7 +247,8 @@ class SOOCH_Connector {
 	}
 
 	/**
-	 * A stock level changed. Tell SOO Cloud when some shopper holds that product, so it knows how many are free.
+	 * A stock level changed. Tell SOO Cloud when a product currently has a hold or had one in the last 24 hours
+	 * (including just after an order reduced stock), so cloud stock stays accurate.
 	 *
 	 * @param WC_Product $product Product.
 	 */
@@ -244,19 +256,53 @@ class SOOCH_Connector {
 		if ( ! self::enabled() || ! $product instanceof WC_Product ) {
 			return;
 		}
-		$stock_id = $product->get_stock_managed_by_id();
-		global $wpdb;
-		$held = $wpdb->get_var(
-			$wpdb->prepare( 'SELECT 1 FROM ' . SOOCH_Db::holds() . " WHERE stock_id = %d AND status = 'active' AND expires > %d LIMIT 1", $stock_id, time() ) // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery
-		);
-		if ( $held ) {
-			self::emit(
-				'stock.updated',
-				array(
-					'product_ref' => (string) $stock_id,
-					'stock'       => (int) $product->get_stock_quantity(),
-				)
+		$stock_id = (int) $product->get_stock_managed_by_id();
+		$recent   = false !== get_transient( 'sooch_recent_' . $stock_id );
+		if ( ! $recent ) {
+			global $wpdb;
+			$held = $wpdb->get_var(
+				$wpdb->prepare( 'SELECT 1 FROM ' . SOOCH_Db::holds() . " WHERE stock_id = %d AND status = 'active' AND expires > %d LIMIT 1", $stock_id, time() ) // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery
 			);
+			if ( ! $held ) {
+				return;
+			}
+		}
+		self::emit(
+			'stock.updated',
+			array(
+				'product_ref' => (string) $stock_id,
+				'stock'       => (int) $product->get_stock_quantity(),
+			)
+		);
+	}
+
+	/**
+	 * After WooCommerce reduces stock for an order, push fresh stock levels for any recently held items.
+	 *
+	 * @param WC_Order $order Order.
+	 */
+	public static function on_order_stock_reduced( $order ) {
+		if ( ! self::enabled() || ! $order instanceof WC_Order ) {
+			return;
+		}
+		$seen = array();
+		foreach ( $order->get_items() as $item ) {
+			if ( ! $item instanceof WC_Order_Item_Product ) {
+				continue;
+			}
+			$prod = $item->get_product();
+			if ( ! $prod ) {
+				continue;
+			}
+			$sid = (int) $prod->get_stock_managed_by_id();
+			if ( isset( $seen[ $sid ] ) ) {
+				continue;
+			}
+			$seen[ $sid ] = true;
+			$owner        = ( $sid === $prod->get_id() ) ? $prod : wc_get_product( $sid );
+			if ( $owner instanceof WC_Product ) {
+				self::on_stock( $owner );
+			}
 		}
 	}
 
@@ -272,20 +318,35 @@ class SOOCH_Connector {
 		if ( false !== get_transient( 'sooch_cloud_backoff' ) ) {
 			return;
 		}
-		if ( function_exists( 'fastcgi_finish_request' ) ) {
+		if ( function_exists( 'litespeed_finish_request' ) ) {
+			litespeed_finish_request();
+		} elseif ( function_exists( 'fastcgi_finish_request' ) ) {
 			fastcgi_finish_request();
 		}
 		self::flush( 1 );
 	}
 
 	/**
+	 * Cron handler: drain up to 5 batches per minute during spikes.
+	 */
+	public static function cron_flush() {
+		for ( $i = 0; $i < 5; $i++ ) {
+			if ( ! self::flush( 5 ) ) {
+				break;
+			}
+		}
+	}
+
+	/**
 	 * Send queued events. Failed ones wait and try again later. Old ones are dropped.
+	 * Claims selected rows before sending so concurrent PHP workers do not send duplicate batches.
 	 *
 	 * @param int $timeout Seconds to wait for SOO Cloud.
+	 * @return bool True if a batch was sent successfully and more rows may remain.
 	 */
 	public static function flush( $timeout = 5 ) {
 		if ( ! self::enabled() ) {
-			return;
+			return false;
 		}
 		global $wpdb;
 		$table = SOOCH_Db::outbox();
@@ -295,7 +356,14 @@ class SOOCH_Connector {
 
 		$rows = $wpdb->get_results( $wpdb->prepare( "SELECT id, payload, attempts FROM {$table} WHERE next_try <= %d ORDER BY id ASC LIMIT %d", $now, self::BATCH ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
 		if ( empty( $rows ) ) {
-			return;
+			return false;
+		}
+
+		$ids = implode( ',', array_map( 'intval', wp_list_pluck( $rows, 'id' ) ) );
+		// Claim these rows for 30 seconds so parallel PHP requests do not double-send the same batch.
+		$claimed = (int) $wpdb->query( $wpdb->prepare( "UPDATE {$table} SET next_try = %d WHERE id IN ({$ids}) AND next_try <= %d", $now + 30, $now ) ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
+		if ( $claimed <= 0 ) {
+			return false;
 		}
 
 		$events = array();
@@ -308,13 +376,12 @@ class SOOCH_Connector {
 
 		$res  = self::request( 'POST', '/v1/events', wp_json_encode( array( 'events' => $events ) ), $timeout );
 		$code = is_wp_error( $res ) ? 0 : (int) wp_remote_retrieve_response_code( $res );
-		$ids  = implode( ',', array_map( 'intval', wp_list_pluck( $rows, 'id' ) ) );
 
 		if ( 200 === $code ) {
 			delete_transient( 'sooch_cloud_backoff' );
 			$wpdb->query( "DELETE FROM {$table} WHERE id IN ({$ids})" ); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery
 			update_option( 'sooch_cloud_last', array( 'time' => $now, 'ok' => true, 'sent' => count( $events ) ), false );
-			return;
+			return count( $rows ) >= self::BATCH;
 		}
 
 		// Not accepted (down, slow, error). Keep the events and try again later, a little slower each time.
@@ -337,6 +404,7 @@ class SOOCH_Connector {
 				update_option( 'sooch_cloud_enabled', 'no', false );
 			}
 		}
+		return false;
 	}
 
 	/**
@@ -365,12 +433,17 @@ class SOOCH_Connector {
 		if ( is_array( $cached ) ) {
 			return $cached;
 		}
-		$res = self::request( 'GET', '/v1/report?days=' . (int) $days, '', 5 );
+		if ( false !== get_transient( 'sooch_cloud_report_err' ) ) {
+			return new WP_Error( 'sooch_report', 'SOO Cloud did not answer recently.' );
+		}
+		$res = self::request( 'GET', '/v1/report?days=' . (int) $days, '', 3 );
 		if ( is_wp_error( $res ) ) {
+			set_transient( 'sooch_cloud_report_err', 1, MINUTE_IN_SECONDS );
 			return $res;
 		}
 		$data = json_decode( wp_remote_retrieve_body( $res ), true );
 		if ( 200 !== (int) wp_remote_retrieve_response_code( $res ) || ! is_array( $data ) ) {
+			set_transient( 'sooch_cloud_report_err', 1, MINUTE_IN_SECONDS );
 			return new WP_Error( 'sooch_report', 'SOO Cloud did not return the report.' );
 		}
 		set_transient( 'sooch_cloud_report', $data, 60 );
@@ -457,12 +530,14 @@ class SOOCH_Connector {
 	/**
 	 * The proof, made with the secret of this shop, that a shopper may ask SOO Cloud about its place in line.
 	 *
-	 * @param string $ref    Stock owner id (the product id at SOO Cloud).
-	 * @param string $holder Shopper id.
+	 * @param string   $ref    Stock owner id (the product id at SOO Cloud).
+	 * @param string   $holder Shopper id.
+	 * @param int|null $exp    Optional Unix expiry timestamp (15 minutes).
 	 * @return string
 	 */
-	public static function queue_sig( $ref, $holder ) {
-		return substr( hash_hmac( 'sha256', 'q|' . $ref . '|' . $holder, (string) get_option( 'sooch_cloud_secret', '' ) ), 0, 32 );
+	public static function queue_sig( $ref, $holder, $exp = null ) {
+		$msg = null !== $exp ? ( 'q|' . $ref . '|' . $holder . '|' . (int) $exp ) : ( 'q|' . $ref . '|' . $holder );
+		return substr( hash_hmac( 'sha256', $msg, (string) get_option( 'sooch_cloud_secret', '' ) ), 0, 32 );
 	}
 
 	/**
@@ -487,7 +562,21 @@ class SOOCH_Connector {
 			return null;
 		}
 		$path = '/v1/queue/gate?product=' . rawurlencode( (string) $ref ) . '&holder=' . rawurlencode( (string) $holder );
-		$res  = self::request( 'GET', $path, '', 0.4 );
+		// Enforce a real 400 ms cURL timeout (WP_Http_Curl otherwise rounds sub-second timeouts up to 1 second).
+		$ms_timeout = function ( $handle ) {
+			if ( defined( 'CURLOPT_TIMEOUT_MS' ) && defined( 'CURLOPT_CONNECTTIMEOUT_MS' ) ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt
+				curl_setopt( $handle, CURLOPT_CONNECTTIMEOUT_MS, 400 );
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.curl_curl_setopt
+				curl_setopt( $handle, CURLOPT_TIMEOUT_MS, 400 );
+			}
+		};
+		add_action( 'http_api_curl', $ms_timeout, 10, 1 );
+		try {
+			$res = self::request( 'GET', $path, '', 1 );
+		} finally {
+			remove_action( 'http_api_curl', $ms_timeout, 10 );
+		}
 		if ( is_wp_error( $res ) || 200 !== (int) wp_remote_retrieve_response_code( $res ) ) {
 			set_transient( 'sooch_q_down', 1, 30 );
 			return null;
@@ -589,8 +678,9 @@ class SOOCH_Connector {
 			wp_die( esc_html__( 'You cannot do this.', 'soo-cart-hold-for-woocommerce' ), 403 );
 		}
 		check_admin_referer( 'sooch_cloud_disconnect', 'sooch_nonce' );
-		$deleted = self::disconnect();
-		wp_safe_redirect( add_query_arg( array( 'page' => 'sooch', 'cloud' => $deleted ? 'disconnected' : 'disconnected_local' ), admin_url( 'admin.php' ) ) );
+		$res  = self::disconnect();
+		$note = ! empty( $res['deleted'] ) ? ( ! empty( $res['active_subscription'] ) ? 'disconnected_sub' : 'disconnected' ) : 'disconnected_local';
+		wp_safe_redirect( add_query_arg( array( 'page' => 'sooch', 'cloud' => $note ), admin_url( 'admin.php' ) ) );
 		exit;
 	}
 

@@ -51,12 +51,12 @@ class SOOCH_Settings {
 	}
 
 	/**
-	 * Most units one shopper can hold of one item. Zero means no limit.
+	 * Most units one shopper can hold of one item. Defaults to 2; zero means no limit.
 	 *
 	 * @return int
 	 */
 	public static function max_per_shopper() {
-		return max( 0, (int) get_option( 'sooch_max_per_shopper', 0 ) );
+		return max( 0, (int) get_option( 'sooch_max_per_shopper', 2 ) );
 	}
 
 	/**

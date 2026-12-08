@@ -2,7 +2,7 @@
 /**
  * Plugin Name: SOO Cart Hold for WooCommerce
  * Description: Real cart holds with a live countdown, and a Second Chance alert for shoppers who find the item held. Never edits the stock count.
- * Version: 0.4.0
+ * Version: 0.4.1
  * Requires at least: 6.4
  * Requires PHP: 7.4
  * Requires Plugins: woocommerce
@@ -16,7 +16,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'SOOCH_VERSION', '0.4.0' );
+define( 'SOOCH_VERSION', '0.4.1' );
 define( 'SOOCH_FILE', __FILE__ );
 define( 'SOOCH_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SOOCH_URL', plugin_dir_url( __FILE__ ) );
@@ -40,7 +40,22 @@ require_once SOOCH_DIR . 'includes/class-sooch-admin.php';
 register_activation_hook(
 	__FILE__,
 	function () {
+		global $wpdb;
 		SOOCH_Db::install();
+		if ( false === get_option( 'sooch_max_per_shopper', false ) ) {
+			add_option( 'sooch_max_per_shopper', 2, '', false );
+		}
+		// Check whether this database supports MySQL GET_LOCK for atomic holds.
+		$probe = 'sooch_probe_' . md5( DB_NAME . $wpdb->prefix );
+		$wpdb->suppress_errors( true );
+		$got = $wpdb->get_var( $wpdb->prepare( 'SELECT GET_LOCK(%s, 1)', $probe ) );
+		if ( '1' === (string) $got ) {
+			$wpdb->get_var( $wpdb->prepare( 'SELECT RELEASE_LOCK(%s)', $probe ) );
+			update_option( 'sooch_has_lock', 'yes', false );
+		} else {
+			update_option( 'sooch_has_lock', 'no', false );
+		}
+		$wpdb->suppress_errors( false );
 		if ( ! wp_next_scheduled( 'sooch_cleanup' ) ) {
 			wp_schedule_event( time() + 300, 'hourly', 'sooch_cleanup' );
 		}

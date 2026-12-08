@@ -6,7 +6,7 @@ Tested up to: 7.1
 Requires PHP: 7.4
 WC requires at least: 8.0
 WC tested up to: 11.3
-Stable tag: 0.4.0
+Stable tag: 0.4.1
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -70,14 +70,14 @@ This plugin works without any external service. It contacts a service only if th
 * When you connect: the address of your site and the plugin version. The owner ticks a box first.
 * While connected, from the shop server, each time a hold starts, changes or ends, a shopper finds an item held, or the stock of a held product changes: a pseudonymous shopper id, the product id, the number of units, the times, the stock level, and, when a hold became an order, the value of the held items (price without tax times units). These events show which items are held and how many.
 * The shopper id is a one-way hash made in your shop. It stays the same for the same shopper in your shop, so it can link the actions of that shopper. Treat it as personal data. It is not an email address, a name or an account number.
-* Only if the owner turns on "Let the browsers of waiting shoppers ask SOO Cloud directly" (off by default): the browser of a shopper who waits for an item sends the shop id and the product id to SOO Cloud, to ask whether the item is free. No cookie is used. SOO Cloud and its network provider, Cloudflare, receive the IP address of the shopper, as any website does. SOO Cloud uses it only in memory, to limit abuse, and does not store it.
+* Only if the owner turns on "Let the browsers of waiting shoppers ask SOO Cloud directly" (off by default): only the browser of a shopper who is actively waiting on a currently held item sends the shop id and the product id to SOO Cloud, to ask whether the item is free. Browsers viewing unheld or unguarded products do not contact SOO Cloud. No cookie is sent to SOO Cloud. SOO Cloud and its network provider, Cloudflare, receive the IP address of the waiting shopper, as any website does. SOO Cloud uses it only in memory, to limit abuse, and does not store it.
 * Once connected, the shop asks SOO Cloud for its plan (the shop id, signed). Nothing about shoppers is sent for this.
 * Only if the owner turns on the fair queue (Pro plan, and the browser choice above): before the shop takes a hold for an item that shoppers waited for, it asks SOO Cloud whose turn it is (the product id and the pseudonymous shopper id, signed). The page of a waiting shopper asks SOO Cloud for its place in line (the shop id, the product id, the pseudonymous shopper id and a signature made by the shop). No cookie is used. SOO Cloud keeps the turns for 30 days. The IP address is handled as described above.
 * Never sent: names, email addresses, postal addresses, phone numbers, payment data. Apart from the data above (the held product, its units and the value of the held items), nothing about the cart is sent.
 
 **Your shoppers:** the choice of the shop owner to connect does not replace information to shoppers. Tell your shoppers about SOO Cloud in your privacy policy. The plugin adds suggested text for it under Settings > Privacy. Whether the law that applies to you asks for more, for example consent, is a legal question for you.
 
-**Control:** the button "Disconnect and delete my data at SOO Cloud" stops all sending and asks SOO Cloud to delete everything about your shop. Deleting the plugin does the same. Data is kept at most 30 days for shoppers who waited, 90 days for ended holds.
+**Control:** the button "Disconnect and delete my data at SOO Cloud" stops all sending and asks SOO Cloud to delete everything about your shop (note: disconnecting does not automatically cancel an active Pro subscription in Paddle; cancel paid plans via your Paddle receipt email). Deleting the plugin also asks SOO Cloud to delete your shop data (if SOO Cloud is unreachable at that moment, write to addons@prestasoo.com). Data is kept at most 30 days for shoppers who waited, 90 days for ended holds.
 
 **Terms of use and privacy policy:** https://cloud.prestasoo.com/terms and https://cloud.prestasoo.com/privacy
 
@@ -103,7 +103,7 @@ If nobody else wants the unit, the hold is taken again at once, without a messag
 
 = Does it work with page cache plugins? =
 
-Yes. The page HTML is the same for every visitor. The status calls send "no-store" headers and use no cookie for visitors who hold nothing.
+Yes. The page HTML is the same for every visitor. Status calls to your shop send "no-store" headers; visitors who neither hold an item nor wait on a held item receive no WooCommerce session cookie from this plugin.
 
 = How many shoppers can wait for one item? =
 
@@ -115,7 +115,7 @@ Items that manage stock, with backorders off. By default only low-stock items ar
 
 = Can one shopper hold everything? =
 
-Set "Most units one shopper can hold" for drops. By default there is no limit.
+By default, one shopper can hold at most 2 units of any guarded item (and anonymous IPs are rate-limited per hour). You can change "Most units one shopper can hold" under WooCommerce > Cart Hold (set to 1 for strict single-unit drops, or 0 for no limit).
 
 = What data does it store in my shop? =
 
@@ -133,6 +133,12 @@ No.
 4. Results (with the optional SOO Cloud numbers) and settings.
 
 == Changelog ==
+
+= 0.4.1 =
+* Fix: sold-out products (stock 0 after an order completes) now report `soldout` and never trigger a false "It's free now!" alert or Fair Queue turn; stock reductions after order completion are also pushed to SOO Cloud for recently held products.
+* Fix: when "browsers ask SOO Cloud directly" is enabled, only browsers actively waiting on a currently held item call SOO Cloud (unguarded and open products stop polling and never contact SOO Cloud), and Cloudflare edge caching on `/v1/light` is no longer bypassed by a cache-buster.
+* Security: waiting-shopper registration and Fair Queue tokens now require an established WooCommerce session cookie, short-lived 15-minute signed expiry, and per-IP rate limits; variation status checks validate parent product ownership and publish status; all frontend notice rendering uses DOM APIs instead of `innerHTML`.
+* Changed: default `max_per_shopper` for new installs is now `2` (instead of unlimited) with an hourly per-IP new-hold limit for anonymous visitors; Fair Queue gate now enforces a real 400 ms cURL timeout (`CURLOPT_TIMEOUT_MS`); added `litespeed_finish_request()` support, outbox batch claiming (`BATCH = 100`), Shop Manager settings capability, `GET_LOCK` capability notice, and active Paddle subscription warning on disconnect.
 
 = 0.4.0 =
 * New: the fair queue, the first feature of the Pro plan of SOO Cloud. The first shopper in line has a short turn when an item becomes free. Shoppers see their place in line. Off by default, and only for shops on the Pro plan that also turned on the browser choice.
@@ -165,6 +171,9 @@ No.
 * First prototype.
 
 == Upgrade Notice ==
+
+= 0.4.1 =
+Security, accuracy, and performance hardening for cart holds, SOO Cloud polling, and Fair Queue. Recommended for all users.
 
 = 0.4.0 =
 Adds the optional fair queue (SOO Cloud Pro, with a free 14-day trial). Off by default; nothing changes unless you enable it.

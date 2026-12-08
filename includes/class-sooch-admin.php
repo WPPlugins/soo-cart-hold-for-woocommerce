@@ -15,10 +15,20 @@ class SOOCH_Admin {
 	public static function init() {
 		add_action( 'admin_menu', array( __CLASS__, 'menu' ) );
 		add_action( 'admin_init', array( __CLASS__, 'register' ) );
+		add_filter( 'option_page_capability_sooch', array( __CLASS__, 'capability' ) );
 		add_action( 'admin_post_sooch_release_all', array( __CLASS__, 'release_all' ) );
 		add_action( 'admin_init', array( __CLASS__, 'privacy_text' ) );
 		add_action( 'woocommerce_product_options_stock_fields', array( __CLASS__, 'product_field' ) );
 		add_action( 'woocommerce_process_product_meta', array( __CLASS__, 'save_product_field' ) );
+	}
+
+	/**
+	 * Capability required to save settings (matches the submenu so Shop Managers can save).
+	 *
+	 * @return string
+	 */
+	public static function capability() {
+		return 'manage_woocommerce';
 	}
 
 	/**
@@ -56,7 +66,7 @@ class SOOCH_Admin {
 		register_setting( 'sooch', 'sooch_ttl_minutes', array( 'sanitize_callback' => array( __CLASS__, 'clamp_ttl' ), 'default' => 15 ) );
 		register_setting( 'sooch', 'sooch_mode', array( 'sanitize_callback' => array( __CLASS__, 'mode' ), 'default' => SOOCH_Settings::MODE_LOW ) );
 		register_setting( 'sooch', 'sooch_threshold', array( 'sanitize_callback' => array( __CLASS__, 'at_least_one' ), 'default' => 5 ) );
-		register_setting( 'sooch', 'sooch_max_per_shopper', array( 'sanitize_callback' => 'absint', 'default' => 0 ) );
+		register_setting( 'sooch', 'sooch_max_per_shopper', array( 'sanitize_callback' => 'absint', 'default' => 2 ) );
 		register_setting( 'sooch', 'sooch_use_poll_file', array( 'sanitize_callback' => array( __CLASS__, 'yes_no' ), 'default' => 'no' ) );
 	}
 
@@ -190,6 +200,7 @@ class SOOCH_Admin {
 			'consent'            => array( 'error', __( 'Tick the box to agree before you connect.', 'soo-cart-hold-for-woocommerce' ) ),
 			'error'              => array( 'error', __( 'SOO Cloud did not accept the connection. Try again later.', 'soo-cart-hold-for-woocommerce' ) ),
 			'disconnected'       => array( 'success', __( 'Disconnected. SOO Cloud deleted the data of this shop.', 'soo-cart-hold-for-woocommerce' ) ),
+			'disconnected_sub'   => array( 'warning', __( 'Disconnected and deleted your shop data at SOO Cloud. Note: your Pro subscription in Paddle is still active — cancel it using the link in your Paddle receipt email or write to addons@prestasoo.com.', 'soo-cart-hold-for-woocommerce' ) ),
 			'disconnected_local' => array( 'warning', __( 'Disconnected here, but SOO Cloud could not confirm the deletion. Ask addons@prestasoo.com to delete the data.', 'soo-cart-hold-for-woocommerce' ) ),
 			'browser_on'         => array( 'success', __( 'Waiting shoppers now ask SOO Cloud directly. Tell your shoppers in your privacy policy (suggested text: Settings > Privacy).', 'soo-cart-hold-for-woocommerce' ) ),
 			'browser_off'        => array( 'success', __( 'Waiting shoppers ask your shop again.', 'soo-cart-hold-for-woocommerce' ) ),
@@ -263,11 +274,20 @@ class SOOCH_Admin {
 					</td></tr>
 				<?php endif; ?>
 				<?php if ( ! is_wp_error( $report ) ) : ?>
-					<tr><td><strong><?php esc_html_e( 'Sales protected (another shopper was waiting for the same item)', 'soo-cart-hold-for-woocommerce' ); ?></strong></td><td><strong><?php echo esc_html( $report['protected']['count'] ); ?></strong> &middot; <?php echo wp_kses_post( wc_price( $report['protected']['value'] ) ); ?></td></tr>
-					<tr><td><?php esc_html_e( 'Shoppers who found an item held', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php echo esc_html( $report['waiters'] ); ?></td></tr>
-					<tr><td><?php esc_html_e( 'Told "it is free now"', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php echo esc_html( $report['alerted'] ); ?></td></tr>
-					<tr><td><?php esc_html_e( 'Came back and took the item', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php echo esc_html( $report['recovered'] ); ?></td></tr>
-					<tr><td><strong><?php esc_html_e( 'Second Chance sales (orders)', 'soo-cart-hold-for-woocommerce' ); ?></strong></td><td><strong><?php echo esc_html( $report['second_chance_sales']['count'] ); ?></strong> &middot; <?php echo wp_kses_post( wc_price( $report['second_chance_sales']['value'] ) ); ?></td></tr>
+					<?php
+					$prot_cnt = isset( $report['protected']['count'] ) ? (int) $report['protected']['count'] : 0;
+					$prot_val = isset( $report['protected']['value'] ) ? (float) $report['protected']['value'] : 0.0;
+					$sc_cnt   = isset( $report['second_chance_sales']['count'] ) ? (int) $report['second_chance_sales']['count'] : 0;
+					$sc_val   = isset( $report['second_chance_sales']['value'] ) ? (float) $report['second_chance_sales']['value'] : 0.0;
+					?>
+					<tr><td><strong><?php esc_html_e( 'Sales while another shopper was waiting', 'soo-cart-hold-for-woocommerce' ); ?></strong></td><td><strong><?php echo esc_html( $prot_cnt ); ?></strong> &middot; <?php echo wp_kses_post( wc_price( $prot_val ) ); ?></td></tr>
+					<tr><td><?php esc_html_e( 'Shoppers who found an item held', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php echo esc_html( isset( $report['waiters'] ) ? (int) $report['waiters'] : 0 ); ?></td></tr>
+					<tr><td><?php esc_html_e( 'Told "it is free now"', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php echo esc_html( isset( $report['alerted'] ) ? (int) $report['alerted'] : 0 ); ?></td></tr>
+					<tr><td><?php esc_html_e( 'Came back and took the item', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php echo esc_html( isset( $report['recovered'] ) ? (int) $report['recovered'] : 0 ); ?></td></tr>
+					<tr><td><strong><?php esc_html_e( 'Second Chance sales (orders)', 'soo-cart-hold-for-woocommerce' ); ?></strong></td><td><strong><?php echo esc_html( $sc_cnt ); ?></strong> &middot; <?php echo wp_kses_post( wc_price( $sc_val ) ); ?></td></tr>
+					<?php if ( isset( $report['turns_passed'] ) && (int) $report['turns_passed'] > 0 ) : ?>
+						<tr><td><?php esc_html_e( 'Fair queue turns passed without adding', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php echo esc_html( (int) $report['turns_passed'] ); ?></td></tr>
+					<?php endif; ?>
 				<?php else : ?>
 					<tr><td><?php esc_html_e( 'Numbers', 'soo-cart-hold-for-woocommerce' ); ?></td><td><?php esc_html_e( 'SOO Cloud did not answer. Try again in a moment.', 'soo-cart-hold-for-woocommerce' ); ?></td></tr>
 				<?php endif; ?>
@@ -313,10 +333,11 @@ class SOOCH_Admin {
 					<?php endif; ?>
 				<?php endif; ?>
 			<?php endif; ?>
-			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:12px">
+			<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin-top:12px;max-width:760px">
 				<input type="hidden" name="action" value="sooch_cloud_disconnect" />
 				<?php wp_nonce_field( 'sooch_cloud_disconnect', 'sooch_nonce' ); ?>
 				<?php submit_button( __( 'Disconnect and delete my data at SOO Cloud', 'soo-cart-hold-for-woocommerce' ), 'secondary', 'sooch_cloud_disconnect_button', false ); ?>
+				<p class="description"><?php esc_html_e( 'Disconnecting deletes your shop data at SOO Cloud, but does not cancel an active Pro subscription in Paddle. Cancel paid plans via your Paddle receipt email.', 'soo-cart-hold-for-woocommerce' ); ?></p>
 			</form>
 		<?php endif; ?>
 		<?php
@@ -333,6 +354,10 @@ class SOOCH_Admin {
 		?>
 		<div class="wrap">
 			<h1>SOO Cart Hold</h1>
+
+			<?php if ( 'no' === get_option( 'sooch_has_lock', '' ) ) : ?>
+				<div class="notice notice-warning"><p><?php esc_html_e( 'Your database did not return a MySQL GET_LOCK during activation. Cart holds may not be atomic under simultaneous add-to-cart traffic on this database.', 'soo-cart-hold-for-woocommerce' ); ?></p></div>
+			<?php endif; ?>
 
 			<?php // phpcs:ignore WordPress.Security.NonceVerification.Recommended
 			if ( isset( $_GET['released'] ) ) : ?>

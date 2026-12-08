@@ -65,18 +65,26 @@ class SOOCH_Light {
 			return $out;
 		}
 
+		$pstatus = $wpdb->get_var( $wpdb->prepare( "SELECT post_status FROM {$wpdb->posts} WHERE ID = %d", $product_id ) );
+		if ( 'publish' !== $pstatus ) {
+			return $out;
+		}
+
 		$owner = $product_id;
 		$meta  = self::meta( $product_id );
 
 		if ( $variation_id ) {
+			$vrow = $wpdb->get_row( $wpdb->prepare( "SELECT post_parent, post_status FROM {$wpdb->posts} WHERE ID = %d", $variation_id ), ARRAY_A );
+			if ( ! $vrow || 'publish' !== $vrow['post_status'] || (int) $vrow['post_parent'] !== (int) $product_id ) {
+				return $out;
+			}
 			$vmeta = self::meta( $variation_id );
 			if ( isset( $vmeta['_manage_stock'] ) && 'yes' === $vmeta['_manage_stock'] ) {
 				$owner = $variation_id;
 				$meta  = $vmeta;
 			} else {
-				$parent = (int) $wpdb->get_var( $wpdb->prepare( "SELECT post_parent FROM {$wpdb->posts} WHERE ID = %d", $variation_id ) );
-				$owner  = $parent ? $parent : $product_id;
-				$meta   = self::meta( $owner );
+				$owner = $product_id;
+				$meta  = self::meta( $owner );
 			}
 		}
 
